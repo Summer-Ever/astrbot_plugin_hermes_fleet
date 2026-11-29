@@ -232,10 +232,17 @@ class TestClock(unittest.TestCase):
 
 
 class TestResidentBlocks(unittest.TestCase):
-    def test_seven_blocks(self) -> None:
+    def test_eight_blocks(self) -> None:
         self.assertEqual(
-            len(ResidentBlock), 7,
-            "常驻是封闭七席（新增 intimacy），加成员要改注入预算")
+            len(ResidentBlock), 8,
+            "常驻是封闭八席，加成员要同时改注入预算与维护提示词")
+
+    def test_style_examples_sits_right_after_style(self) -> None:
+        """示例必须紧贴风格：中间夹别的词条，模型会把示例读成另一条设定的补充。"""
+        order = ResidentBlock.ordered()
+        self.assertIs(
+            order[order.index(ResidentBlock.STYLE) + 1],
+            ResidentBlock.STYLE_EXAMPLES)
 
     def test_address_is_first(self) -> None:
         """称呼必须排第一：模型对靠前内容注意力更高，排后面会叫错人。"""

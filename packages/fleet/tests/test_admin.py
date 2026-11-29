@@ -9,7 +9,7 @@
 - 编辑之后 owner 不能丢（hermes_core 出过这个事故）
 - 删除必须是软删且可回滚
 - 合并目标不能是墓碑，来源不能含目标自身
-- 常驻六槽位恒在（区分「清空过」与「没设置」）
+- 常驻八槽位恒在（区分「清空过」与「没设置」）
 """
 
 from __future__ import annotations
@@ -179,9 +179,14 @@ class TestResident(AdminBase):
     async def test_all_slots_always_present(self) -> None:
         """没设置过的槽位也要出现——否则界面上「清空过」和「没设置」长得一样。"""
         slots = await admin.resident_of(self.db, BOT, "u1", "private")
-        self.assertEqual(len(slots), 7)
+        self.assertEqual(len(slots), 8)
         self.assertEqual(slots["address"], "")
         self.assertEqual(slots["intimacy"], "")
+        self.assertEqual(slots["style_examples"], "")
+        # 顺序即注入顺序：口吻示例必须紧跟在回复风格后面
+        keys = list(slots)
+        self.assertEqual(
+            keys[keys.index("style") + 1], "style_examples")
 
     async def test_save_then_clear(self) -> None:
         await admin.save_resident(self.db, BOT, "u1", "private", "address", "叫哥哥")

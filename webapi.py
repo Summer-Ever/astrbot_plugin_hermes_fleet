@@ -136,6 +136,13 @@ class FleetWebAPI:
              "插件配置（分组 + schema）"),
             (f"{self.prefix}/config/save", self.config_save, ["POST"],
              "保存插件配置"),
+            # ---- 注入提示词：独立页面编辑，保存即生效 ----
+            (f"{self.prefix}/inject/prompt", self.inject_prompt_get, ["GET"],
+             "注入提示词模板：当前值与内置默认值"),
+            (f"{self.prefix}/inject/prompt/save", self.inject_prompt_save, ["POST"],
+             "保存注入提示词模板（下一轮对话即生效，无需重载）"),
+            (f"{self.prefix}/inject/preview", self.inject_preview, ["POST"],
+             "用示例词条渲染一次模板，看实际会注入什么"),
         ]
         for route, handler, methods, desc in routes:
             try:
@@ -1491,6 +1498,100 @@ class FleetWebAPI:
             "saved": sorted(cleaned),
             "needs_reload": sorted(k for k in cleaned if k in NEEDS_RELOAD),
         })
+
+    # ------------------------------------------------------------ 注入提示词
+
+    @staticmethod
+    def _preview_blocks() -> dict:
+        """预览用的示例词条。挑的是「一眼能看出称呼和忌口有没有拼进去」
+        的内容，而不是 lorem——模板改坏了要能立刻看出来。"""
+        from hermes_contracts import ResidentBlock
+
+        return {
+            ResidentBlock.ADDRESS: "小满",
+            ResidentBlock.ASSISTANT: "阿岩，温柔沉稳的男友，话不多",
+            ResidentBlock.USER: "27 岁，在杭州做产品经理，养了一只猫叫团子",
+            ResidentBlock.PREFERENCE: "花生过敏；怕水；已经戒辣",
+            ResidentBlock.INTIMACY: "在一起三年，习惯用行动表达关心",
+            ResidentBlock.STYLE: "两三句话说完，不用感叹号，不说教",
+            ResidentBlock.STYLE_EXAMPLES: (
+                "用户：今天加班到十点，累死了 "
+                "你：那就先把今天的班放我这儿，你去躺着。"
+            ),
+            ResidentBlock.RULES: "不主动提大福；不追问行程",
+        }
+
+    def _active_template(self) -> str:
+        """当前生效的模板：配置为空就用内置默认（返回空串表示默认）。"""
+        return str(self._cfg("inject_prompt_template", "") or "")
+
+    async def inject_prompt_get(self):
+        from hermes_fleet.resident import (
+            MAX_INJECT_TEMPLATE_CHARS,
+            TEMPLATE_PLACEHOLDERS,
+            default_template,
+        )
+
+        raw = self._active_template()
+        return json_response({
+            "template": raw.strip() or default_template(),
+            "default": default_template(),
+            "custom": bool(raw.strip()),
+            "placeholders": [{"token": t, "hint": h}
+                             for t, h in TEMPLATE_PLACEHOLDERS],
+            "max_chars": MAX_INJECT_TEMPLATE_CHARS,
+        })
+
+    async def inject_prompt_save(self):
+        """保存模板。校验失败就整条拒绝——半套模板注入出去比不注入更糟。"""
+        from hermes_fleet.resident import default_template, validate_template
+
+        conf = self.plugin.config
+        if conf is None:
+            return self._fail("插件配置不可用", 500)
+        body = await self._body()
+        if body.get("reset"):
+            # 写空串而不是写展开后的默认文本：以后插件升级改了默认文案，
+            # 「恢复默认」的用户能自动拿到新版，而不是冻在旧文案上。
+            value = ""
+        else:
+            value = str(body.get("template") or "")
+            err = validate_template(value)
+            if err:
+                return self._fail(err)
+        try:
+            conf.update({"inject_prompt_template": value})
+            saver = getattr(conf, "save_config_async", None)
+            if saver is not None:
+                await saver()
+        except Exception:
+            logger.error(f"[hermes_fleet] 保存注入提示词失败:\n{_tb()}")
+            return self._fail("保存失败，详见插件日志", 500)
+        return json_response({
+            "saved": True,
+            "custom": bool(value.strip()),
+            "template": value.strip() or default_template(),
+        })
+
+    async def inject_preview(self):
+        """拿示例词条渲染一次，不写任何库。"""
+        from hermes_fleet.resident import render_inject, validate_template
+
+        body = await self._body()
+        raw = body.get("template")
+        template = str(raw).strip() if isinstance(raw, str) else ""
+        if not template:
+            template = self._active_template().strip()
+        if template:
+            err = validate_template(template)
+            if err:
+                return self._fail(err)
+        text = render_inject(
+            self._preview_blocks(),
+            is_group=bool(body.get("is_group")),
+            template=template,
+        )
+        return json_response({"text": text, "chars": len(text)})
 
 
 def _q_int(name: str, default: int) -> int:

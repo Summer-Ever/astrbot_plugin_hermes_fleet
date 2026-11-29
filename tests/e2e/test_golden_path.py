@@ -66,6 +66,48 @@ class GoldenPathTest(unittest.IsolatedAsyncioTestCase):
         await self.plugin.on_llm_request(ev, req)
         self.assertEqual(len(req.extra_user_content_parts), 1)
 
+    async def test_口吻示例只能由用户提供且不被清空连带删除(self) -> None:
+        """示例是「用户教的」：模型不能自己编，也不能被「清空常驻」顺手抹掉。"""
+        ev = self.env.event(message="以后这样跟我说话")
+
+        msg = await self.plugin.tool_update_resident(
+            ev, "style_examples", "用户：在吗 你：在。说。")
+        self.assertIn("空的", msg, "空槽时不许凭空编示例")
+
+        ev.message_str = "口吻示例：用户：在吗 你：在。说。"
+        msg = await self.plugin.tool_update_resident(
+            ev, "style_examples", "用户：在吗 你：在。说。")
+        self.assertIn("已更新", msg)
+        snap = await self.plugin.svc.resident_snapshot(
+            await self.plugin.svc.scene(**self.plugin._scene_args(ev)))
+        self.assertIn("在。说。", snap["style_examples"])
+
+        ev.message_str = "清空常驻记忆"
+        msg = await self.plugin.tool_update_resident(ev, "style_examples", "")
+        self.assertIn("保留", msg, "清空常驻不该连带删示例")
+
+        ev.message_str = "把口吻示例删掉"
+        msg = await self.plugin.tool_update_resident(ev, "style_examples", "")
+        self.assertIn("已清空", msg, "用户明确点名时才允许清")
+
+    async def test_偏好不会被存成归档记忆(self) -> None:
+        """「我喜欢吃烤肠」应进常驻，不是归档——模型实际选了 save_memory。"""
+        ev = self.env.event(message="我喜欢吃烤肠")
+
+        msg = await self.plugin.tool_save_memory(ev, "阿漂喜欢吃烤肠", kind="preference")
+        self.assertIn("update_resident", msg)
+        self.assertEqual((await self.env.stats())["memories"], 0, "偏好不该进归档")
+
+        msg = await self.plugin.tool_save_memory(
+            ev, "阿漂希望被称呼为阿漂", kind="profile")
+        self.assertIn("update_resident", msg)
+        self.assertEqual((await self.env.stats())["memories"], 0)
+
+        # 真正该归档的事件照常写入
+        msg = await self.plugin.tool_save_memory(ev, "上周去了杭州", kind="fact")
+        self.assertIn("已保存", msg)
+        self.assertEqual((await self.env.stats())["memories"], 1)
+
     async def test_落库到总结到检索到删除(self) -> None:
         ev = self.env.event(message="我平时只喝乌龙茶")
 
@@ -141,7 +183,7 @@ class GoldenPathTest(unittest.IsolatedAsyncioTestCase):
     async def test_管理台路由全部注册(self) -> None:
         routes = self.env.register_web_apis()
 
-        self.assertEqual(len(routes), 41, f"路由数量变了：{sorted(routes)}")
+        self.assertEqual(len(routes), 44, f"路由数量变了：{sorted(routes)}")
         overview = "/astrbot_plugin_hermes_fleet/overview"
         self.assertIn(overview, routes)
         self.assertEqual(routes[overview]["methods"], ["GET"])

@@ -217,11 +217,18 @@ class MemoryService:
             for block, entry in entries.items()
             if entry is not None and entry.text.strip()
         }
+        template = ""
+        if self._inject_template_of is not None:
+            try:
+                template = str(self._inject_template_of() or "")
+            except Exception:
+                template = ""
         return render_inject(
             blocks,
             is_group=scene.is_group,
             query=query,
             max_chars=MAX_INJECT_CHARS,
+            template=template,
         )
 
     # ------------------------------------------------------------ 落库

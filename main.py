@@ -325,6 +325,9 @@ class HermesFleet(Star):
             # 上面的全局配置。解析器是纯读，registry 内部有 meta 缓存。
             overrides_of=self.registry.overrides_of,
             block_limits_of=self._resident_limit,
+            # 注入提示词模板每次请求实时读：管理台保存后下一轮就生效，
+            # 不用重载插件（重载会打断正在跑的后台任务）。
+            inject_template_of=lambda: self._get_cfg("inject_prompt_template", ""),
             # 检索日志：后台日志 + 管理台「向量模型 → 运行日志」共用一行。
             search_log=self._search_log,
         )
@@ -729,6 +732,21 @@ class HermesFleet(Star):
         text = str(content or "").strip()
         if not text:
             return "内容为空，未保存。"
+        # 硬拦截：模型在「我喜欢吃烤肠」这类句子上会本能地选 save_memory(kind=preference)，
+        # 因为 kind 枚举里就有 preference，比整段改写常驻省事得多。实测确实发生了：
+        # 归档里多出一条「阿漂喜欢吃烤肠」，而「偏好与忌讳」词条还是空的。
+        # 光靠工具描述劝不动，所以这里直接退回，并指名该走哪个词条。
+        kind_norm = str(kind or "fact").strip().lower()
+        if kind_norm in ("preference", "偏好"):
+            return (
+                "没有存成归档记忆：「用户的偏好与忌讳」是每轮都要用到的稳定信息，"
+                "请改用 update_resident，block 传 preference，把这条并进现有内容后整段写回。"
+            )
+        if kind_norm in ("profile", "画像"):
+            return (
+                "没有存成归档记忆：「用户的客观信息」是每轮都要用到的稳定信息，"
+                "请改用 update_resident，block 传 user，把这条并进现有内容后整段写回。"
+            )
         memory = await self.svc.save(scene, text, kind=str(kind or "fact"))
         return f"已保存（编号 #{int(memory.id)}）：{memory.content}"
 
@@ -753,11 +771,34 @@ class HermesFleet(Star):
         # 「修改亲密关系和情感表达」指令整段覆盖。
         from hermes_fleet.resident import resolve_block
 
-        if resolve_block(str(block or "")) is ResidentBlock.INTIMACY:
+        target = resolve_block(str(block or ""))
+        if target is ResidentBlock.INTIMACY:
             return (
                 "「亲密关系与情感表达」不由你维护：它只能由用户本人用"
                 "「修改亲密关系和情感表达」指令整段改写。请继续正常对话，不要改写它。"
             )
+        if target is ResidentBlock.STYLE_EXAMPLES:
+            # 口吻示例是「用户教的」，不是「模型总结的」。两道闸：
+            # ① 空槽时不许凭空编写，除非用户这话里明确在给示例；
+            # ② 「清空常驻」不许顺带抹掉它，除非用户明确说删口吻示例。
+            said = str(getattr(event, "message_str", "") or "")
+            explicit = any(k in said for k in ("示例", "口吻", "例子"))
+            if not str(text or "").strip():
+                if not explicit:
+                    return (
+                        "「口吻示例」已保留：它是用户提供的示范对话，"
+                        "清空其它常驻时不要连带删除。"
+                        "只有用户明确说删口吻示例时才清空它。"
+                    )
+            elif not explicit:
+                current = (await self.svc.resident_snapshot(scene)).get(
+                    ResidentBlock.STYLE_EXAMPLES.value, "")
+                if not str(current or "").strip():
+                    return (
+                        "「口吻示例」现在还是空的，不能由你凭空编写：需要用户先"
+                        "提供 1~2 段真实对话。请用一句话请他给一段例子"
+                        "（例如「挑两句你希望我怎么回的话发我」），不要自己编。"
+                    )
         try:
             entry = await self.svc.set_resident(scene, str(block or ""), str(text or ""))
         except ValueError as exc:

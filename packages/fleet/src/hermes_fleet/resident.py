@@ -42,6 +42,7 @@ BLOCK_LABELS: dict[ResidentBlock, str] = {
     ResidentBlock.PREFERENCE: "偏好与忌讳",
     ResidentBlock.INTIMACY: "亲密关系与情感表达",
     ResidentBlock.STYLE: "回复风格",
+    ResidentBlock.STYLE_EXAMPLES: "口吻示例",
     ResidentBlock.RULES: "规则与避雷",
 }
 
@@ -59,6 +60,9 @@ INJECT_LABELS: dict[ResidentBlock, str] = {
     ResidentBlock.PREFERENCE: "用户的偏好与忌讳",
     ResidentBlock.INTIMACY: "与对方的亲密关系和情感表达",
     ResidentBlock.STYLE: "回复风格要求",
+    # 标签里必须写清「模仿而不是复述」：示例正文是真实对话，模型很容易
+    # 把里面的“小满”“杭州”当成事实记下来，变成凭空引用。
+    ResidentBlock.STYLE_EXAMPLES: "用户认可的口吻示例（模仿句式与语气，不要复述内容或当成事实）",
     ResidentBlock.RULES: "规则与避雷",
 }
 
@@ -108,6 +112,10 @@ BLOCK_ALIASES: dict[str, ResidentBlock] = {
     "规则避雷": ResidentBlock.RULES,
     "避雷": ResidentBlock.RULES,
     "风格": ResidentBlock.STYLE,
+    "口吻": ResidentBlock.STYLE_EXAMPLES,
+    "示例": ResidentBlock.STYLE_EXAMPLES,
+    "例子": ResidentBlock.STYLE_EXAMPLES,
+    "对话示例": ResidentBlock.STYLE_EXAMPLES,
     "人设": ResidentBlock.ASSISTANT,
     "助手": ResidentBlock.ASSISTANT,
     "用户": ResidentBlock.USER,
@@ -322,6 +330,10 @@ def conflict_signal(blocks: dict[ResidentBlock, str], query: str,
 
     hits: list[tuple[ResidentBlock, list[str]]] = []
     for block in ResidentBlock.ordered():
+        # 口吻示例是「素材」不是「事实」：里面的地名、人名、称呼是对话的
+        # 一部分，拿它去和本轮发言比对，会把闲聊误判成「画像过时了」。
+        if block is ResidentBlock.STYLE_EXAMPLES:
+            continue
         text = str(blocks.get(block) or "")
         if not text.strip():
             continue
@@ -427,6 +439,9 @@ def direction_advice(block: ResidentBlock | str, text: str) -> str:
     target = block if isinstance(block, ResidentBlock) else resolve_block(str(block))
     if target is None:
         return ""
+    # 示例里出现「叫我」「我叫」是台词，不代表词条放错了。
+    if target is ResidentBlock.STYLE_EXAMPLES:
+        return ""
     if target is ResidentBlock.ADDRESS:
         # 含「叫我 X」时说明用户确实在讲称呼，即使句子里带了「我叫」也不算错位。
         if _SELF_REF.search(t) and not _ADDRESS_REF.search(t):
@@ -450,8 +465,100 @@ def direction_advice(block: ResidentBlock | str, text: str) -> str:
     return ""
 
 
+# ---------------------------------------------------------------------------
+# 可编辑模板（管理台「注入提示词」页）
+# ---------------------------------------------------------------------------
+# 用户可以整段改注入块的措辞，动态内容用占位符留位：
+#
+#   {{open}}    块首边界声明
+#   {{group}}   群聊声明（私聊时是空行，渲染后消失）
+#   {{header}}  词条区标题（没有词条时是空行）
+#   {{blocks}}  词条行，多行
+#   {{note}}    本轮状态提醒（没有时是空行）
+#   {{close}}   块尾闭合标记
+#
+# 三个占位符是硬约束，理由是它们各自守着一件不能坏的事：
+#   · `{{blocks}}` 不在了，常驻就白存了——用户看不到任何效果；
+#   · `{{open}}` 不在了，`has_inject_block` 认不出注入块，工具调用循环里
+#     会一轮一轮重复追加，系统提示词越来越长；
+#   · `{{close}}` 不在了，词条区没有边界，后面的维护约定会被当成词条正文。
+#
+# 默认模板由现有常量拼出来，不另抄一份文案：常量改了默认模板自动跟随，
+# 不会出现「默认值过时」这种只改一处漏一处的 bug。
+MAX_INJECT_TEMPLATE_CHARS = 8_000
+
+TEMPLATE_PLACEHOLDERS: tuple[tuple[str, str], ...] = (
+    ("{{open}}", "块首边界声明（必填）"),
+    ("{{group}}", "群聊声明，私聊时自动消失"),
+    ("{{header}}", "词条区标题，无词条时自动消失"),
+    ("{{blocks}}", "常驻词条（必填）"),
+    ("{{note}}", "本轮状态提醒，没有时自动消失"),
+    ("{{close}}", "块尾闭合标记（必填）"),
+)
+
+
+def default_template() -> str:
+    """把当前默认注入块展开成可编辑模板。"""
+    return "\n".join([
+        "{{open}}",
+        "{{group}}",
+        "{{header}}",
+        "{{blocks}}",
+        *MAINT_NOTES,
+        "{{note}}",
+        "{{close}}",
+    ])
+
+
+def validate_template(template: str) -> str:
+    """检查用户模板能不能安全使用。返回错误文案，空串表示通过。
+
+    校验放在这里而不是 webapi：它是「模板会怎么被渲染」的一部分，
+    改了渲染规则却没改校验，就会出现「保存成功但注入块没边界」。
+    """
+    text = str(template or "")
+    if not text.strip():
+        return "模板不能为空；想用内置文案请点「恢复默认」。"
+    if len(text) > MAX_INJECT_TEMPLATE_CHARS:
+        return (f"模板太长（{len(text)} 字），上限 "
+                f"{MAX_INJECT_TEMPLATE_CHARS} 字。")
+    if "{{blocks}}" not in text:
+        return "必须保留 {{blocks}}：删掉它，常驻词条就不会被注入。"
+    if "{{open}}" not in text and INJECT_OPEN not in text:
+        return ("必须保留块首标记：写 {{open}}，或原样保留 "
+                "[记忆系统上下文…] 那一行。删掉它会导致同一轮重复注入。")
+    if "{{close}}" not in text and INJECT_CLOSE not in text:
+        return ("必须保留块尾标记：写 {{close}}，或原样保留 "
+                "[/记忆系统上下文] 那一行。删掉它注入块就没有闭合边界。")
+    return ""
+
+
+def _render_template(filled: list[tuple[ResidentBlock, str]], *,
+                     is_group: bool, note: str, template: str) -> str:
+    """按用户模板渲染。空行会被整行丢掉，所以可选片段可以直接占一行。"""
+    mapping = {
+        "{{open}}": INJECT_OPEN,
+        "{{close}}": INJECT_CLOSE,
+        "{{group}}": GROUP_NOTE if is_group else "",
+        "{{header}}": INJECT_HEADER if filled else "",
+        "{{note}}": note or "",
+    }
+    out = template
+    for key, value in mapping.items():
+        out = out.replace(key, value)
+    # `{{blocks}}` 最后替换：词条正文来自历史对话，里面若恰好出现
+    # `{{note}}` 之类的字样，不能被二次展开成系统文案。
+    blocks_text = "\n".join(
+        f"- {INJECT_LABELS.get(block, block.value)}：{text}"
+        for block, text in filled
+    )
+    out = out.replace("{{blocks}}", blocks_text)
+    return "\n".join(row for row in out.splitlines() if row.strip())
+
+
 def render_inject(blocks: dict[ResidentBlock, str], *, is_group: bool,
-                  query: str = "", max_chars: int = MAX_INJECT_CHARS) -> str:
+                  query: str = "", max_chars: int = MAX_INJECT_CHARS,
+                  template: str = "") -> str:
     """拼出每轮的注入块。常驻全空时也返回维护约定，不会是空串。
 
     `blocks` 里的空槽由调用方过滤（`ResidentEntry.text` 为空即未设置），
@@ -460,24 +567,31 @@ def render_inject(blocks: dict[ResidentBlock, str], *, is_group: bool,
     超预算时**先丢尾部词条、再考虑丢整段词条区**，结构行（边界声明、维护
     约定、闭合标记）永远保留：对拼好的整串做 `clip` 会把闭合标记切掉，
     模型从此看到的是一个没有边界的块——那比少两条词条危险得多。
+
+    `template` 非空时走用户自定义模板；空串保持原来的拼装路径，
+    这样「没配过」和「行为与旧版逐字节一致」是同一件事。
     """
+    filled_blocks = {
+        b: str(blocks.get(b) or "").strip() for b in ResidentBlock.ordered()
+    }
+    filled = [(b, t) for b, t in filled_blocks.items() if t]
+    # 三级：精确（点名词条）> 泛化（在说自己的状况）> 不说。
+    # 只加一行。两句 80 字的叮嘱挤在一起，模型反而两条都跳过——
+    # 而且它们要说的是同一件事：核对词条，别新旧并存。
+    note = conflict_signal(filled_blocks, query) or drift_note(filled_blocks, query)
+
+    if str(template or "").strip():
+        return _render_template(
+            filled, is_group=is_group, note=note, template=str(template))
+
     head = [INJECT_OPEN]
     if is_group:
         head.append(GROUP_NOTE)
 
     maint = list(MAINT_NOTES)
-    filled_blocks = {
-        b: str(blocks.get(b) or "").strip() for b in ResidentBlock.ordered()
-    }
-    # 三级：精确（点名词条）> 泛化（在说自己的状况）> 不说。
-    # 只加一行。两句 80 字的叮嘱挤在一起，模型反而两条都跳过——
-    # 而且它们要说的是同一件事：核对词条，别新旧并存。
-    note = conflict_signal(filled_blocks, query) or drift_note(filled_blocks, query)
     if note:
         maint.append(note)
     tail = maint + [INJECT_CLOSE]
-
-    filled = [(b, t) for b, t in filled_blocks.items() if t]
 
     body: list[str] = []
     if filled:
@@ -555,14 +669,18 @@ __all__ = [
     "INJECTION_PATTERNS",
     "MAINT_NOTES",
     "MAX_INJECT_CHARS",
+    "MAX_INJECT_TEMPLATE_CHARS",
     "STATE_CHANGE_WORDS",
+    "TEMPLATE_PLACEHOLDERS",
     "append_system_prompt",
     "clean_text",
     "conflict_signal",
+    "default_template",
     "direction_advice",
     "drift_note",
     "is_injection",
     "render_inject",
     "resolve_block",
     "state_change_signal",
+    "validate_template",
 ]

@@ -161,6 +161,11 @@ class ConflictTest(unittest.TestCase):
     def test_空词条不参与匹配(self) -> None:
         self.assertEqual(conflict_signal({}, "我在杭州上班"), "")
 
+    def test_口吻示例不参与冲突匹配(self) -> None:
+        """示例里的地名、称呼是台词，不是画像；拿它比对会把闲聊误判成过时。"""
+        blocks = {ResidentBlock.STYLE_EXAMPLES: "用户：我在深圳上班 你：嗯。"}
+        self.assertEqual(conflict_signal(blocks, "我在深圳上班"), "")
+
     def test_近况词给了弱提示但不点名(self) -> None:
         note = drift_note(self.BLOCKS, "我现在在深圳上班")
         self.assertIn("近况", note)

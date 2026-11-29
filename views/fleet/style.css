@@ -707,3 +707,25 @@ html[data-theme="light"] .logbox { background: #0f1218; }
 .logbox .logline { padding: 1px 0; }
 .logbox .logline:nth-child(even) { background: rgba(255, 255, 255, .03); }
 
+
+/* ---------------------------------------------------------------- 注入提示词 */
+
+.prompt-layout {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 14px; margin-bottom: 14px;
+}
+.prompt-editor {
+  width: 100%; min-height: 420px; resize: vertical;
+  font-size: 12.5px; line-height: 1.65; tab-size: 2;
+}
+.prompt-actions { margin: 10px 0 0; }
+.prompt-preview {
+  margin: 0; padding: 12px; min-height: 340px; max-height: 60vh;
+  background: var(--panel-2); border: 1px solid var(--border);
+  border-radius: 9px; font-size: 12.5px; line-height: 1.65;
+  white-space: pre-wrap; word-break: break-word; overflow: auto;
+}
+.prompt-group {
+  display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
+}
+.notice.info { background: var(--panel-2); color: var(--muted); }

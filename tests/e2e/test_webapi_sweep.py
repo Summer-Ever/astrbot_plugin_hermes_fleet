@@ -1,4 +1,4 @@
-"""管理台路由扫雷：41 条接口逐条真调用，不允许未捕获异常或 500。
+"""管理台路由扫雷：44 条接口逐条真调用，不允许未捕获异常或 500。
 
 为什么值得单独一层：`webapi.py` 是「页面点了没反应」的高发区，而它的
 单元测试（`console` / `admin`）只测纯逻辑，测不到「handler 名称写错、
@@ -37,7 +37,7 @@ class WebAPISweepTest(unittest.IsolatedAsyncioTestCase):
         load_main()
 
     async def asyncSetUp(self) -> None:
-        # 41 条路由串行跑完约 0.1s，正好压在 asyncio debug 的慢任务阈值上。
+        # 44 条路由串行跑完约 0.1s，正好压在 asyncio debug 的慢任务阈值上。
         # 这不是卡顿，调高阈值免得每次 CI 都刷一条误导性的告警。
         asyncio.get_running_loop().slow_callback_duration = 5.0
         self.env = PluginEnv()
@@ -48,7 +48,7 @@ class WebAPISweepTest(unittest.IsolatedAsyncioTestCase):
         await self.env.close()
 
     async def test_空参数逐条调用不崩(self) -> None:
-        self.assertEqual(len(self.routes), 41, f"路由变了：{sorted(self.routes)}")
+        self.assertEqual(len(self.routes), 44, f"路由变了：{sorted(self.routes)}")
 
         failures: list[str] = []
         for route in sorted(self.routes):
@@ -347,6 +347,51 @@ class WebAPISweepTest(unittest.IsolatedAsyncioTestCase):
         })
         res = await self.routes[f"{PREFIX}/resident/limits"]["handler"]()
         self.assertEqual(res["status"], 400, res)
+
+    async def test_注入提示词模板保存后下一轮就生效(self) -> None:
+        """模板是真的接在注入链路上，不是只写进配置文件。"""
+        ev = self.env.event(message="你好")
+        await self.env.turn(ev, "你好")
+
+        get_route = f"{PREFIX}/inject/prompt"
+        save_route = f"{PREFIX}/inject/prompt/save"
+        preview_route = f"{PREFIX}/inject/preview"
+
+        web_request.reset()
+        res = await self.routes[get_route]["handler"]()
+        self.assertEqual(res["status"], 200, res)
+        self.assertIs(res["data"]["custom"], False, "默认应是内置模板")
+        self.assertTrue(res["data"]["placeholders"], "占位符说明不该是空的")
+
+        custom = "\n".join([
+            "{{open}}", "[自定义抬头]", "{{header}}", "{{blocks}}",
+            "{{note}}", "{{close}}",
+        ])
+        web_request.reset(payload={"template": custom})
+        res = await self.routes[save_route]["handler"]()
+        self.assertEqual(res["status"], 200, res)
+        self.assertIs(res["data"]["custom"], True)
+
+        # 不重建 service、不重载插件，下一轮注入就该变。
+        scene = await self.env.plugin.svc.scene(
+            platform_id="qq-01", sender_id="u1", group_id="", is_group=False)
+        block = await self.env.plugin.svc.inject_block(scene, "")
+        self.assertIn("[自定义抬头]", block)
+
+        web_request.reset(payload={"is_group": False})
+        res = await self.routes[preview_route]["handler"]()
+        self.assertEqual(res["status"], 200, res)
+        self.assertIn("[自定义抬头]", res["data"]["text"])
+
+        # 缺 {{blocks}} 的模板整条拒绝，不能写进去（写了常驻词条就白存）。
+        web_request.reset(payload={"template": "{{open}}\n只有抬头\n{{close}}"})
+        res = await self.routes[save_route]["handler"]()
+        self.assertEqual(res["status"], 400, res)
+
+        web_request.reset(payload={"reset": True})
+        res = await self.routes[save_route]["handler"]()
+        self.assertEqual(res["status"], 200, res)
+        self.assertIs(res["data"]["custom"], False, "恢复默认后应回到内置模板")
 
 
 if __name__ == "__main__":

@@ -20,6 +20,8 @@
       <nav class="nav" id="nav">
         <div class="nav-sec">记忆数据</div>
         <a href="#/" data-nav="accounts"><span class="dot"></span>账号台</a>
+        <div class="nav-sec">记忆注入</div>
+        <a href="#/prompt" data-nav="prompt"><span class="dot"></span>注入提示词</a>
         <div class="nav-sec">模型与索引</div>
         <a href="#/vector" data-nav="vector"><span class="dot"></span>向量模型</a>
         <a href="#/models" data-nav="models"><span class="dot"></span>模型链</a>
@@ -428,6 +430,58 @@
         </section>
       </section>
 
+      <!-- ------------------------------------------------------ 注入提示词 -->
+      <section class="view hidden" id="view-prompt">
+        <header class="topbar">
+          <div>
+            <h1>注入提示词</h1>
+            <p>每轮对话插入的常驻记忆块。整段可改，保存后下一轮对话即生效</p>
+          </div>
+          <div class="top-actions">
+            <button class="btn ghost" id="btn-prompt-reset">恢复默认</button>
+            <button class="btn primary" id="btn-prompt-save">保存并生效</button>
+          </div>
+        </header>
+
+        <div class="notice info" id="prompt-notice"></div>
+
+        <div class="prompt-layout">
+          <section class="panel pad">
+            <div class="panel-head">
+              <h2 class="pane-title">模板</h2>
+              <span class="hint" id="prompt-state">—</span>
+            </div>
+            <textarea class="input prompt-editor mono" id="prompt-editor"
+                      spellcheck="false" placeholder="正在读取…"></textarea>
+            <div class="toolbar right prompt-actions">
+              <span class="hint grow" id="prompt-msg"></span>
+              <button class="btn tiny" id="btn-prompt-preview">预览</button>
+            </div>
+          </section>
+
+          <section class="panel pad">
+            <div class="panel-head">
+              <h2 class="pane-title">预览</h2>
+              <label class="hint prompt-group">
+                <input type="checkbox" id="prompt-group" /> 按群聊渲染
+              </label>
+            </div>
+            <pre class="prompt-preview mono" id="prompt-preview">点「预览」查看实际注入内容。</pre>
+            <div class="hint" id="prompt-chars"></div>
+          </section>
+        </div>
+
+        <section class="panel pad">
+          <h2 class="pane-title">可用占位符</h2>
+          <table class="table">
+            <thead>
+              <tr><th>占位符</th><th>说明</th></tr>
+            </thead>
+            <tbody id="prompt-tokens"><tr><td colspan="2" class="hint">读取中…</td></tr></tbody>
+          </table>
+        </section>
+      </section>
+
       <!-- ---------------------------------------------------------- 设置 -->
       <section class="view hidden" id="view-settings">
         <header class="topbar">
@@ -472,6 +526,7 @@
   <script src="./detail.js"></script>
   <script src="./vector.js"></script>
   <script src="./models.js"></script>
+  <script src="./prompt.js"></script>
   <script src="./settings.js"></script>
 </body>
 </html>

@@ -19,7 +19,8 @@ GROUPS: list[tuple[str, list[str]]] = [
     ("记忆注入", ["memory_injection", "inject_to_system_prompt", "capture_messages",
                   "recall_k", "group_private_memory",
                   "group_memory_shared",
-                  "resident_block_max_chars", "resident_intimacy_max_chars"]),
+                  "resident_block_max_chars", "resident_intimacy_max_chars",
+                  "inject_prompt_template"]),
     # 这一组在「向量模型」页渲染，不放设置页：模型来源、下载与否、索引状态
     # 和这些参数是同一件事，分两页会让人来回找。
     ("向量检索", ["recall_mode", "vector_provider", "vector_base_url",
@@ -60,6 +61,12 @@ NEEDS_RELOAD: set[str] = {
 }
 
 
+# 这些键在设置页不渲染：长文本需要多行编辑器，塞进设置页会变成一个
+# 单行 input，改起来没法用。它们在 schema 里保留，只为了跟着配置文件
+# 一起持久化，编辑入口在「注入提示词」页。
+HIDDEN_KEYS: set[str] = {"inject_prompt_template"}
+
+
 def _item(key: str, meta: dict, value: Any) -> dict:
     return {
         "key": key,
@@ -84,6 +91,8 @@ def schema_groups(schema: dict, values: dict) -> list[dict]:
             if not isinstance(meta, dict):
                 continue
             seen.add(key)
+            if key in HIDDEN_KEYS:
+                continue
             items.append(_item(key, meta, values.get(key, meta.get("default"))))
         if items:
             groups.append({"title": title, "items": items})
@@ -91,7 +100,7 @@ def schema_groups(schema: dict, values: dict) -> list[dict]:
     rest = [
         _item(key, meta, values.get(key, meta.get("default")))
         for key, meta in schema.items()
-        if key not in seen and isinstance(meta, dict)
+        if key not in seen and key not in HIDDEN_KEYS and isinstance(meta, dict)
     ]
     if rest:
         groups.append({"title": "其他", "items": rest})

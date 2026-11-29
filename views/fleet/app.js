@@ -557,12 +557,13 @@
     }
     if (raw.startsWith("vector")) return { name: "vector" };
     if (raw.startsWith("models")) return { name: "models" };
+    if (raw.startsWith("prompt")) return { name: "prompt" };
     if (raw.startsWith("settings")) return { name: "settings" };
     return { name: "accounts" };
   }
 
   function showView(name) {
-    ["accounts", "detail", "vector", "models", "settings"].forEach((key) => {
+    ["accounts", "detail", "vector", "models", "prompt", "settings"].forEach((key) => {
       const node = $("view-" + key);
       if (node) node.classList.toggle("hidden", key !== name);
     });
