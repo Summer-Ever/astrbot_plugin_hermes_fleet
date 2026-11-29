@@ -282,6 +282,26 @@ def _finish_reason(resp) -> str:
         return ""
 
 
+_MEMORY_HELP = """memory 的四个动作：
+
+search(query) —— 检索本账号的归档记忆。用户问「你记得吗 / 我之前说过什么 / 我的偏好是什么」时先查再答。
+  查不到就如实说没记录，别断言「记忆被清空」；每轮注入的常驻设定不在归档里。query 用一两个区分度高的词，没命中就换词再查。
+
+save(content, kind) —— 存一条归档记忆：具体事件、经历、一次性事实（如「上周去了杭州」）。只按需检索，不每轮带上。
+  每轮都用得上的稳定信息（称呼、自我设定、用户画像、偏好、风格、规则）不要存归档，改走 update。
+  kind 取 fact 或 summary；preference / profile 会被退回。
+
+update(block, text) —— 整段改写一个常驻词条，传空 text = 清空该词条。各记什么别写串：
+  address 用户希望被怎么称呼；assistant 你自己的设定（名字、身份、语气）；user 用户的客观信息；
+  preference 用户的喜好与忌讳；style 回复风格要求；style_examples 用户给的口吻示例（只学句式语气，里面的人名地名不当事实）；rules 禁止事项。
+  用新文本整段覆盖，不存在「追加一条」。调用判据是「哪句话更新」，不是用户说没说「记住」：
+  ① 要求记住、修改或忘掉某条稳定信息；② 他说的现状与词条不符（词条写杭州、他说在深圳）——以本轮为准改写那一条，不要让新旧两种说法并存；③ 同一件事说得更具体。
+  注入块出现 [本轮] 就是在提示第 ② 类，按它指的词条核对。用户没提的不要擅自改写；词条按场景隔离（私聊与各群各一套）。
+  intimacy（亲密关系与情感表达）不由你维护，只由用户本人用指令整段改写。
+
+forget(memory_id) —— 删掉一条归档记忆。用户明确要求「忘掉这件事」时使用；编号来自 search 结果（形如 #12）。
+"""
+
 @register(
     "astrbot_plugin_hermes_fleet",
     "Summer-Ever",
@@ -703,8 +723,43 @@ class HermesFleet(Star):
             logger.error(f"[hermes_fleet] 落库失败:\n{traceback.format_exc(limit=6)}")
 
     # ------------------------------------------------------------ 工具面
+    # 单一入口：四个记忆动作共用一份 schema。原来四个工具各占一条描述，
+    # 每轮固定注入约 660 字；合成 action 分发后降到约 150 字，全量规则
+    # 挪进 help，只在模型真要动手时取一次。
+    @filter.llm_tool(name="memory")
+    async def tool_memory(self, event: AstrMessageEvent, action: str,
+                          query: str = "", content: str = "", kind: str = "fact",
+                          block: str = "", text: str = "", memory_id: int = 0) -> str:
+        """记忆入口，按 action 分发。search 检索归档（用户问「你记得吗/我之前说过什么」时先查再答）；
+        save 存一次性事件与事实；update 整段改写常驻词条（每轮注入：称呼、设定、画像、偏好、风格、规则，空文本=清空）；
+        forget 按编号删归档；help 取完整参数说明。
 
-    @filter.llm_tool(name="search_memory")
+        Args:
+            action (string): search / save / update / forget / help
+            query (string): search 用，一两个区分度高的词，没命中就换词再查
+            content (string): save 用，一句简洁的话
+            kind (string): save 用，fact 或 summary；preference、profile 会被退回
+            block (string): update 用；address 只装称呼方式（不装喜好、经历），user 只装客观事实（身份、时间、地点），preference 只装喜好与忌讳；另有 intimacy 只由用户指令改，你不要动它
+            text (string): update 用，该词条完整新文本；整段覆盖，改写前先读旧内容合并，别把原有内容直接抹掉
+            memory_id (number): forget 用，search 结果里的编号
+        """
+        act = str(action or "").strip().lower()
+        if act in ("", "help", "?", "说明"):
+            return _MEMORY_HELP
+        if act in ("search", "查", "检索"):
+            return await self.tool_search_memory(event, str(query or ""))
+        if act in ("save", "存", "记"):
+            return await self.tool_save_memory(
+                event, str(content or ""), kind=str(kind or "fact"))
+        if act in ("update", "改", "常驻"):
+            return await self.tool_update_resident(
+                event, str(block or ""), str(text or ""))
+        if act in ("forget", "删", "忘"):
+            return await self.tool_forget_memory(event, int(memory_id or 0))
+        return (f"未知 action：{act}。可用：search 检索、save 存事实、"
+                "update 改常驻词条、forget 删归档、help 看完整说明。")
+
+
     async def tool_search_memory(self, event: AstrMessageEvent, query: str) -> str:
         """检索本账号保存的归档记忆。用户问「你记得吗 / 我之前说过什么 / 我的偏好是什么」时，先查再答。
 
@@ -717,12 +772,11 @@ class HermesFleet(Star):
         text = await self.svc.search(scene, str(query or ""))
         return text or "没有找到相关记忆。"
 
-    @filter.llm_tool(name="save_memory")
     async def tool_save_memory(self, event: AstrMessageEvent, content: str,
                                kind: str = "fact") -> str:
         """存一条归档记忆：具体事件、经历、一次性事实（如「上周去了杭州」）。只按需检索，不每轮带上。
 
-        每轮都用得上的稳定信息（称呼、自我设定、用户画像、偏好、风格、规则）不要用它，改用 update_resident；kind 传 preference 或 profile 会被退回。
+        每轮都用得上的稳定信息（称呼、自我设定、用户画像、偏好、风格、规则）不要用它，改用 memory(action=update)；kind 传 preference 或 profile 会被退回。
 
         Args:
             content (string): 记忆内容，一句简洁的话
@@ -740,17 +794,16 @@ class HermesFleet(Star):
         if kind_norm in ("preference", "偏好"):
             return (
                 "没有存成归档记忆：「用户的偏好与忌讳」是每轮都要用到的稳定信息，"
-                "请改用 update_resident，block 传 preference，把这条并进现有内容后整段写回。"
+                "请改用 memory(action=update)，block 传 preference，把这条并进现有内容后整段写回。"
             )
         if kind_norm in ("profile", "画像"):
             return (
                 "没有存成归档记忆：「用户的客观信息」是每轮都要用到的稳定信息，"
-                "请改用 update_resident，block 传 user，把这条并进现有内容后整段写回。"
+                "请改用 memory(action=update)，block 传 user，把这条并进现有内容后整段写回。"
             )
         memory = await self.svc.save(scene, text, kind=str(kind or "fact"))
         return f"已保存（编号 #{int(memory.id)}）：{memory.content}"
 
-    @filter.llm_tool(name="update_resident")
     async def tool_update_resident(self, event: AstrMessageEvent, block: str,
                                    text: str) -> str:
         """整段改写一个常驻词条（传空文本 = 清空该词条）。常驻每轮注入，八个词条各记什么别写串：
@@ -818,9 +871,8 @@ class HermesFleet(Star):
         advice = direction_advice(entry.block, entry.text)
         return f"{head}\n{advice}" if advice else head
 
-    @filter.llm_tool(name="forget_memory")
     async def tool_forget_memory(self, event: AstrMessageEvent, memory_id: int) -> str:
-        """删掉一条归档记忆。用户明确要求「忘掉这件事」时使用；编号来自 search_memory 的结果（形如 #12）。
+        """删掉一条归档记忆。用户明确要求「忘掉这件事」时使用；编号来自 memory(action=search) 的结果（形如 #12）。
 
         Args:
             memory_id (number): 要删除的记忆编号

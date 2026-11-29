@@ -3,7 +3,7 @@
 覆盖的是「一个用户从说一句话到记忆可用」的完整链路：
 
     常驻写入 → on_llm_request 注入 → 45 秒去重 → on_llm_response 落库
-    → 后台总结出归档记忆 → search_memory 检索 → forget_memory 删除
+    → 后台总结出归档记忆 → memory(action=search) 检索 → memory(action=forget) 删除
 
 这些步骤以前分散在各包的单元测试里，但把它们串起来的那层（`main.py`）
 从未被执行过。最典型的漏法是字段名对不上：`event.get_platform_id()`
@@ -95,12 +95,12 @@ class GoldenPathTest(unittest.IsolatedAsyncioTestCase):
         ev = self.env.event(message="我喜欢吃烤肠")
 
         msg = await self.plugin.tool_save_memory(ev, "阿漂喜欢吃烤肠", kind="preference")
-        self.assertIn("update_resident", msg)
+        self.assertIn("memory(action=update)", msg)
         self.assertEqual((await self.env.stats())["memories"], 0, "偏好不该进归档")
 
         msg = await self.plugin.tool_save_memory(
             ev, "阿漂希望被称呼为阿漂", kind="profile")
-        self.assertIn("update_resident", msg)
+        self.assertIn("memory(action=update)", msg)
         self.assertEqual((await self.env.stats())["memories"], 0)
 
         # 真正该归档的事件照常写入

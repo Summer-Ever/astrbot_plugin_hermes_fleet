@@ -204,8 +204,8 @@ class RenderTest(unittest.TestCase):
         text = render_inject({}, is_group=False, query="你好")
         self.assertIn(INJECT_OPEN, text)
         self.assertIn(INJECT_CLOSE, text)
-        self.assertIn("update_resident", text)
-        self.assertIn("search_memory", text)
+        self.assertIn("memory(action=update)", text)
+        self.assertIn("memory(action=search)", text)
 
     def test_群聊带场景限定_私聊不带(self) -> None:
         self.assertIn(GROUP_NOTE, render_inject({}, is_group=True))
@@ -247,7 +247,7 @@ class RenderTest(unittest.TestCase):
         self.assertTrue(text.endswith(INJECT_CLOSE))
         self.assertEqual(text.count(INJECT_CLOSE), 1)
         self.assertIn(INJECT_OPEN, text)
-        self.assertIn("update_resident", text)
+        self.assertIn("memory(action=update)", text)
         self.assertIn(GROUP_NOTE, text)
         self.assertIn("称呼", text, "前缀词条应当留下，被丢的是尾部")
 

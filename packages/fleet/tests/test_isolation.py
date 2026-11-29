@@ -155,8 +155,8 @@ class TestResidentScope(FleetTestBase):
         """常驻全空时也必须告诉模型该怎么维护——那正是最需要指引的时刻。"""
         p = await self.private("qq-01", "u1")
         block = await self.svc.inject_block(p, "早")
-        self.assertIn("update_resident", block)
-        self.assertIn("search_memory", block)
+        self.assertIn("memory(action=update)", block)
+        self.assertIn("memory(action=search)", block)
 
 
 class TestVisibility(FleetTestBase):
