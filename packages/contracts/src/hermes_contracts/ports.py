@@ -108,6 +108,17 @@ class MemoryStore(Protocol):
         """
         ...
 
+    async def mark_superseded(
+        self, older: MemoryId, newer: MemoryId, *, at: float,
+    ) -> bool:
+        """把 `older` 标记为「被 `newer` 取代」，返回是否真的改了。
+
+        **不是删除**：旧内容必须留着，用户问「我以前不是不喜欢吗」时要能
+        答上来。默认检索用 `superseded_by=0` 过滤，历史模式下才带上。
+        实现要拒绝自环、拒绝已合并/已取代的行（幂等），并保证 newer 存在。
+        """
+        ...
+
     async def list_active(
         self,
         key: MemoryKey,
@@ -130,6 +141,7 @@ class MemoryStore(Protocol):
         viewer: OwnerId,
         viewer_group: str,
         limit: int,
+        include_superseded: bool = False,
     ) -> Sequence[Memory]:
         """在**存储内部**完成粗排 top-k，返回 ≤limit 条候选。
 

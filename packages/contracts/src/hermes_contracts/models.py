@@ -146,6 +146,10 @@ class Memory:
     ts: float = 0.0
     updated_ts: float = 0.0
     merged_into: int = 0
+    # 非 0 表示「已被更新的一条取代」：内容仍然保留（用户问「以前」时要用），
+    # 但默认检索不再召回。与 merged_into 分开两列，是因为语义不同：
+    # 合并是「同一件事说了两遍」，取代是「这件事变了」。
+    superseded_by: int = 0
     hits: int = 0
     importance: float = 0.0
     pinned: bool = False
@@ -153,8 +157,17 @@ class Memory:
     @property
     def is_active(self) -> bool:
         """所有检索都必须带这个条件。写成属性而不是各处手写 `merged_into == 0`，
-        是为了让它能被 grep 到、也被类型检查覆盖。"""
+        是为了让它能被 grep 到、也被类型检查覆盖。
+
+        只判合并，不判取代：`can_read` 是**可见性**（隐私），被取代的旧记忆
+        在「问以前」时仍要能读到。是否召回由 `is_current` 决定。
+        """
         return self.merged_into == 0
+
+    @property
+    def is_current(self) -> bool:
+        """当前版本：既没被合并、也没被更新取代。默认检索只看这一层。"""
+        return self.merged_into == 0 and self.superseded_by == 0
 
     def can_read(self, viewer: OwnerId, *, viewer_group: str = EMPTY) -> bool:
         """完整的可见性判定：归属 + visibility 两个维度。

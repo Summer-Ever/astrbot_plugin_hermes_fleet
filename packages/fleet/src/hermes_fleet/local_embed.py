@@ -418,6 +418,14 @@ class LocalEmbedManager:
         return [{"seq": seq, "ts": ts, "line": line}
                 for seq, ts, line in rows[-max(1, int(limit)):]]
 
+    def note(self, line: str) -> None:
+        """往「运行日志」追加一行插件侧事件（例如一次检索）。
+
+        这个环形缓冲原来只装模型进程的 stdout，于是「检索到底召回了什么、
+        有没有降级」在页面上完全看不见，排查时只能靠猜。
+        """
+        self._append(str(line))
+
     def _append(self, line: str) -> None:
         text = str(line or "").rstrip()
         if not text:

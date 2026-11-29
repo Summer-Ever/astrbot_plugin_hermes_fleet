@@ -98,6 +98,8 @@ class MemoryService:
         clock_now=None,
         overrides_of=None,
         block_limits_of=None,
+        inject_template_of=None,
+        search_log=None,
     ) -> None:
         self.registry = registry
         self.group_private_memory = bool(group_private_memory)
@@ -116,6 +118,13 @@ class MemoryService:
         # 词条字数上限按配置走（管理台「常驻」页可改）。注入成回调而不是
         # 直接读插件配置，是为了这一层仍然能脱离 AstrBot 测。
         self._block_limits_of = block_limits_of
+        # 注入提示词模板同理：回调在读，管理台保存后下一轮就生效，
+        # 不需要重载插件（插件重载会丢掉正在跑的后台任务）。
+        self._inject_template_of = inject_template_of
+        # 检索日志的出口：插件层把它接到后台日志 + 管理台的「运行日志」。
+        # 放成回调而不是在这里 import logging，是为了让 service 保持可测
+        # （测试里传一个 list.append 就能断言记了什么）。
+        self._search_log = search_log
 
     def _limit_for(self, block) -> int:
         base = max_chars_for(block)
@@ -291,6 +300,16 @@ class MemoryService:
             return False
         return True
 
+    # 问「以前」时才召回被取代的旧版本。宁可窄一点：把「原来」这种日常
+    # 词也收进来会让每轮都拖着历史版本注入，反而干扰当前判断。
+    _HISTORY_HINTS = ("以前", "之前", "过去", "曾经", "上次", "当初",
+                      "那时候", "原来我", "不是说过", "还记得")
+
+    @classmethod
+    def _is_history_query(cls, query: str) -> bool:
+        q = str(query or "")
+        return any(word in q for word in cls._HISTORY_HINTS)
+
     async def search(self, scene: Scene, query: str, *, limit: int | None = None) -> str:
         """按该账号的「数据库模式」检索，返回已渲染成文本的结果。
 
@@ -306,14 +325,41 @@ class MemoryService:
         `recall_k` 没有硬上限，k=7 就会把整条检索链路打断。
         """
         take = limit or self._recall_for(scene)
-        if self._recall_mode_for(scene) == "vector":
-            hits = await self._vector_only(scene, query, take)
-            if hits:
-                return render(hits)
-            # 向量档兜底：空库 / 模型未就绪 / 无命中时仍然给字面结果。
-        return await self._literal(scene, query, take)
+        mode = self._recall_mode_for(scene)
+        started = time.perf_counter()
+        history = self._is_history_query(query)
+        hits: list = []
+        fallback = ""
+        if mode == "vector":
+            hits = await self._vector_only(
+                scene, query, take, include_superseded=history)
+            if not hits:
+                # 向量档兜底：空库 / 模型未就绪 / 无命中时仍然给字面结果。
+                fallback = "语义未命中，退回字面"
+        if not hits:
+            hits = await self._literal_hits(
+                scene, query, take, include_superseded=history)
+        # 分数完全并列时让更新的版本排前面。只做 tie-break：不改变原有
+        # 分数排序，避免「新的但更不相关」压掉「旧的但正好命中」。
+        hits.sort(key=lambda h: (
+            -round(float(getattr(h, "score", 0.0) or 0.0), 6),
+            -float(h.memory.updated_ts or h.memory.ts or 0.0),
+        ))
+        self._log_search(scene, query, mode, len(hits), fallback, started)
 
-    async def _literal(self, scene: Scene, query: str, take: int) -> str:
+        current = [h for h in hits if not h.memory.superseded_by]
+        old = [h for h in hits if h.memory.superseded_by] if history else []
+        text = render(current) if current else ""
+        if old:
+            # 历史版本单独成段并标注「已被更新」：角色扮演里既能回答
+            # 「我以前不是不喜欢吗」，又不会把旧结论当成现状。
+            lines = ["【以前说过，后来更新了】"]
+            lines.extend(f"- {h.memory.content}" for h in old)
+            text = (text + "\n" + "\n".join(lines)).strip() if text else "\n".join(lines)
+        return text if text else render([])
+
+    async def _literal_hits(self, scene: Scene, query: str, take: int,
+                            *, include_superseded: bool = False) -> list:
         db = self._db(scene)
         key = MemoryKey(
             bot_id=scene.bot_id,
@@ -328,18 +374,25 @@ class MemoryService:
             viewer=scene.owner_id,
             viewer_group=scene.viewer_group,
             limit=pool,
+            include_superseded=include_superseded,
         )
         usable = [m for m in candidates if self._visible(m, scene)]
-        hits = rerank(query, usable, k=take, now=self._now())
-        return render(hits)
+        return rerank(query, usable, k=take, now=self._now())
 
-    async def _vector_only(self, scene: Scene, query: str, take: int) -> list:
+    async def _vector_only(self, scene: Scene, query: str, take: int,
+                           *, include_superseded: bool = False) -> list:
         """只取向量命中。任何失败都返回空列表，由调用方退回字面。"""
         if self._vector_recall is None:
             return []
         try:
             extra = await self._vector_recall.semantic_hits(scene, query, limit=take)
-        except Exception:  # noqa: BLE001 — 语义召回任何失败都不能拖垮检索
+        except Exception as exc:  # noqa: BLE001 — 语义召回任何失败都不能拖垮检索
+            # 以前这里静默吞掉，结果是「配了向量却一条也召不回」时日志上
+            # 什么都看不到。降级行为不变，但必须留一行线索。
+            self._emit(
+                "[hermes_fleet] 语义检索失败，已退回字面："
+                f"{type(exc).__name__}: {exc}"
+            )
             return []
         out = []
         seen: set[int] = set()
@@ -350,11 +403,41 @@ class MemoryService:
                 continue
             if mid in seen or not self._visible(hit.memory, scene):
                 continue
+            if hit.memory.superseded_by and not include_superseded:
+                # 向量索引保留了被取代的旧内容（历史召回要用），检索默认
+                # 必须在这里挡住，否则「以前不喜欢」会被当成现状。
+                continue
             seen.add(mid)
             out.append(hit)
             if len(out) >= take:
                 break
         return out
+
+    def _emit(self, line: str) -> None:
+        """日志出口。回调本身出错不能影响检索——它只是观测。"""
+        if self._search_log is None:
+            return
+        try:
+            self._search_log(line)
+        except Exception:
+            pass
+
+    def _log_search(self, scene: Scene, query: str, mode: str, n: int,
+                    fallback: str, started: float) -> None:
+        """每次检索留一行：谁、什么词、走的哪档、召回几条、用了多久。
+
+        没有这行，用户报「它说没有记录」时只能靠猜是字面没命中、
+        向量没建好，还是查询词本身太泛。
+        """
+        q = " ".join(str(query or "").split())[:40]
+        who = f"{scene.owner_id or '-'}@{scene.bot_id}"
+        if scene.is_group and scene.group_id:
+            who += f"#{scene.group_id}"
+        ms = (time.perf_counter() - started) * 1000
+        tail = f"（{fallback}）" if fallback else ""
+        self._emit(
+            f"[hermes_fleet] 检索 {who} mode={mode} q={q!r}"
+            f" → {n} 条{tail} {ms:.0f}ms")
 
     # ------------------------------------------------------------ 写记忆
 

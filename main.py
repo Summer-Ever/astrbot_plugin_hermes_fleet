@@ -325,6 +325,8 @@ class HermesFleet(Star):
             # 上面的全局配置。解析器是纯读，registry 内部有 meta 缓存。
             overrides_of=self.registry.overrides_of,
             block_limits_of=self._resident_limit,
+            # 检索日志：后台日志 + 管理台「向量模型 → 运行日志」共用一行。
+            search_log=self._search_log,
         )
         self._inject_guard: dict[str, float] = {}
         self.provider = self._new_fallback()
@@ -344,7 +346,40 @@ class HermesFleet(Star):
             min_active=int(self._get_cfg("consolidate_min_active", 30)),
             max_scopes=int(self._get_cfg("consolidate_scopes_per_bot", 2)),
             max_merges=int(self._get_cfg("consolidate_max_merges", 20)),
+            # 语义配对是默认，字面配对始终是兜底：没开向量、模型没起来、
+            # 超时或报错时 `_semantic_pairs` 返回空表，整理行为与原来一致。
+            semantic_pairs=self._semantic_pairs,
+            conflict_pairs=self._conflict_pairs,
+            log=lambda msg: logger.warning(msg),
         )
+
+    async def _semantic_pairs(self, texts) -> list[tuple[int, int]]:
+        """整理用的语义候选对。任何异常都退回空表，让字面配对独立完成。"""
+        if not as_flag(self._get_cfg("consolidate_semantic", True), True):
+            return []
+        try:
+            if not self.vector.enabled:
+                return []
+            threshold = float(self._get_cfg("consolidate_semantic_threshold", 0.86))
+        except Exception:
+            return []
+        if not (0.0 < threshold <= 1.0):
+            threshold = 0.86
+        return await self.vector.similar_pairs(texts, threshold=threshold)
+
+    async def _conflict_pairs(self, texts) -> list[tuple[int, int]]:
+        """整理用的「高相似但极性相反」候选：给版本取代判定用。"""
+        if not as_flag(self._get_cfg("consolidate_semantic", True), True):
+            return []
+        try:
+            if not self.vector.enabled:
+                return []
+            threshold = float(self._get_cfg("consolidate_semantic_threshold", 0.86))
+        except Exception:
+            return []
+        if not (0.0 < threshold <= 1.0):
+            threshold = 0.86
+        return await self.vector.conflict_pairs(texts, threshold=threshold)
 
     # ------------------------------------------------------------ 工具
 
@@ -753,6 +788,18 @@ class HermesFleet(Star):
         if await self.svc.forget(scene, int(memory_id)):
             return f"已删除记忆 #{int(memory_id)}。"
         return f"没有找到编号 #{int(memory_id)} 的可删除记忆。"
+
+    def _search_log(self, line: str) -> None:
+        """检索事件同时进后台日志和管理台「运行日志」。
+
+        只进后台日志的话，人在「向量模型」页看日志时仍然会以为
+        search_memory 什么都没做；只进页面的话，事后翻日志又找不到。
+        """
+        logger.info(line)
+        try:
+            self.local_embed.note(line)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ 运维命令
 

@@ -20,10 +20,12 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
+import re
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from hermes_contracts import RecallHit
@@ -62,6 +64,49 @@ _PURE_PY_MAX_ROWS = 2048
 _BATCH_WINDOW_S = 0.01
 _MAX_PENDING_QUERIES = 256
 _BATCH_WORKERS = 2
+# 整理配对的内容向量缓存条数。一次整理最多几百条，反复整理同一库时
+# 命中率很高；上限防止长期运行把内存撑大。
+_MAX_PAIR_CACHE = 4096
+
+# 否定极性：语义配对的粗筛，挡住「喜欢 ↔ 讨厌」这类余弦几乎相同但意思
+# 相反的对（实测 0.885～0.965，和真重复 0.876–0.903 无间隔）。
+# 判定放宽到「出现否定字即算否定」，不再要求后接特定动词——实测
+# 「对花生过敏 ↔ 对花生不过敏」余弦 0.965，只收窄到动词表会漏掉。
+_NEG = re.compile(r"不|没|别|无|未|讨厌|厌恶|反感|戒|忌口")
+# 「不错」「不仅」这类含否定字但语义为正，先剔除再判断。
+# 注意不能把「不过」放进来：「不过敏」会被误当成转折词，正好漏掉最该
+# 拦住的“过敏 ↔ 不过敏”。
+_NEG_OK = ("不错", "不仅", "不但", "不如", "无论", "不管",
+           "不得不", "不好意思", "差不多", "不断", "不久", "不少",
+           "不然", "不至于")
+
+
+def _polarity(text: str) -> bool:
+    s = str(text or "")
+    for word in _NEG_OK:
+        s = s.replace(word, "")
+    return bool(_NEG.search(s))
+
+
+def _polarity_clash(a: str, b: str) -> bool:
+    """一边否定、一边肯定 → 不许配对。两边都否定（「不喜欢」vs「讨厌」）正常放行。"""
+    return _polarity(a) != _polarity(b)
+
+
+def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    return dot / (na * nb) if na and nb else 0.0
+
+
+# 更新语标记。事实变更时句子里通常带这些词，而余弦恰恰因为多了「现在」
+# 「改成」「已经」这类状语而掉到 0.6~0.8（实测「住杭州→搬去上海」只有
+# 0.68）。所以带标记的句子额外补「最近邻」候选，靠语义近邻捞回来。
+_UPDATE_MARK = re.compile(
+    "现在|目前|已经|开始|改成|改为|搬到|搬去|搬离|搬家|换到|换了|跳槽|"
+    "转岗|不再|分手|离婚|结婚|戒烟|戒了|辞职|离职|入职|毕业|去世|没有养|"
+    "转学|调岗|升职|退休")
 
 
 def _as_int(raw: object, default: int, *, low: int = 0,
@@ -191,6 +236,7 @@ class VectorGlue:
         # 偶发的 `Cannot operate on a closed database`。
         self._inflight: dict[str, int] = {}
         self._qcache: dict[str, tuple[float, list[float]]] = {}
+        self._pair_cache: OrderedDict[str, list[float]] = OrderedDict()
         self._batch: BatchingEmbedder | None = None
         self._cursor = 0
         self.last_error = ""
@@ -227,6 +273,161 @@ class VectorGlue:
                 return "本机向量模型还没下载，请到「向量模型」页点「下载并启动」"
             return "本机向量模型没有在运行，请到「向量模型」页启动"
         return "embedding 服务尚未就绪"
+
+    # ---------------------------------------------------- 整理用的语义配对
+
+    async def similar_pairs(
+        self,
+        texts: Sequence[str],
+        *,
+        threshold: float = 0.86,
+        timeout_s: float = 20.0,
+    ) -> list[tuple[int, int]]:
+        """返回「余弦相似度 ≥ threshold」的下标对，供整理做**候选召回**。
+
+        只是候选：真正合不合并由模型判定。业界（Mem0/A-MEM）普遍是
+        「向量召回 → LLM 判定」两段式，因为余弦分不开反义（实测
+        `喜欢吃烤肠` 与 `讨厌吃烤肠` 高达 0.885，和真重复 0.876–0.903
+        没有可分间隔），所以这里再用否定极性做一道粗筛，语义相反的
+        一对不进入候选。
+
+        失败一律返回空表（调用方因此退回纯字面配对），不抛给整理流程。
+        """
+        if not self.enabled:
+            return []
+        clean = [str(t or "") for t in texts]
+        if len(clean) < 2:
+            return []
+        try:
+            vecs = await asyncio.wait_for(self._embed_for_pairs(clean), timeout=timeout_s)
+        except Exception as exc:  # noqa: BLE001 — 语义是增强，失败必须降级
+            self.last_error = f"语义配对跳过：{type(exc).__name__}: {exc}"
+            self._log(f"[hermes_fleet] 语义配对跳过，退回字面配对：{type(exc).__name__}: {exc}")
+            return []
+        if len(vecs) != len(clean) or not vecs:
+            return []
+
+        return [(i, j) for i, j, _score in self._scored_pairs(clean, vecs, threshold)
+                if not _polarity_clash(clean[i], clean[j])]
+
+    async def conflict_pairs(
+        self,
+        texts: Sequence[str],
+        *,
+        threshold: float = 0.86,
+        timeout_s: float = 20.0,
+    ) -> list[tuple[int, int]]:
+        """返回可能「新版推翻旧版」的候选对，供整理做版本取代判定。
+
+        与 `similar_pairs` 共用向量与阈值，差别在**不做极性筛选**：
+        事实更新不一定是反义（「住杭州」→「搬去上海」就没有否定词），
+        极性只能当排序优先级，不能当门槛。真正的判定交给模型，prompt 里
+        明确要求「不确定就不输出」——取代是可见性操作，判错会藏掉有效记忆。
+
+        排序：极性相反的排前面（最容易是更新），其余按余弦降序。
+        """
+        if not self.enabled:
+            return []
+        clean = [str(t or "") for t in texts]
+        if len(clean) < 2:
+            return []
+        try:
+            vecs = await asyncio.wait_for(self._embed_for_pairs(clean), timeout=timeout_s)
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = f"冲突召回跳过：{type(exc).__name__}: {exc}"
+            self._log(f"[hermes_fleet] 冲突召回跳过：{type(exc).__name__}: {exc}")
+            return []
+        if len(vecs) != len(clean) or not vecs:
+            return []
+        scored = self._scored_pairs(clean, vecs, threshold)
+        scored.extend(self._neighbors_of_updates(clean, vecs))
+        best: dict[tuple[int, int], float] = {}
+        for i, j, score in scored:
+            pair = (i, j) if i < j else (j, i)
+            if score > best.get(pair, -1.0):
+                best[pair] = score
+        ranked = sorted(
+            ((i, j, s) for (i, j), s in best.items()),
+            key=lambda p: (0 if _polarity_clash(clean[p[0]], clean[p[1]]) else 1, -p[2]))
+        return [(i, j) for i, j, _score in ranked[:40]]
+
+    def _neighbors_of_updates(self, clean: Sequence[str], vecs
+                              ) -> list[tuple[int, int, float]]:
+        """带更新语标记的句子，额外取 3 个语义最近邻（余弦 ≥ 0.55）。
+
+        更新句往往因为多了时间/地点状语而余弦偏低，靠 0.86 门槛会漏掉
+        「住杭州→搬去上海」这类（实测 0.68）。只对带标记的句子扩邻居，
+        候选数量因此有界：一库里带「现在/已经/改成」的记忆是少数。
+        """
+        if not has_numpy():
+            return []
+        import numpy as np
+
+        mat = np.asarray(vecs, dtype=np.float32)
+        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        unit = mat / norms
+        sim = unit @ unit.T
+        np.fill_diagonal(sim, -1.0)
+        out: list[tuple[int, int, float]] = []
+        for i, text in enumerate(clean):
+            if not _UPDATE_MARK.search(text):
+                continue
+            for j in np.argsort(-sim[i])[:3].tolist():
+                score = float(sim[i, j])
+                if score >= 0.55:
+                    out.append((i, int(j), score))
+        return out
+
+    def _scored_pairs(self, clean: Sequence[str], vecs, threshold: float
+                      ) -> list[tuple[int, int, float]]:
+        """所有余弦 ≥ threshold 的下标对（含分数）。矩阵乘法优先。"""
+        n = len(clean)
+        out: list[tuple[int, int, float]] = []
+        if has_numpy():
+            import numpy as np
+
+            mat = np.asarray(vecs, dtype=np.float32)
+            norms = np.linalg.norm(mat, axis=1, keepdims=True)
+            norms[norms == 0] = 1.0
+            unit = mat / norms
+            sim = unit @ unit.T
+            idx = np.where(np.triu(sim >= float(threshold), k=1))
+            for i, j in zip(idx[0].tolist(), idx[1].tolist()):
+                out.append((int(i), int(j), float(sim[i, j])))
+            return out
+        for i in range(n):
+            for j in range(i + 1, n):
+                score = _cosine(vecs[i], vecs[j])
+                if score >= threshold:
+                    out.append((i, j, score))
+        return out
+
+    async def _embed_for_pairs(self, texts: Sequence[str]) -> list[list[float]]:
+        """批量向量化，带内容指纹缓存：同一批记忆重复整理时不再付算力。"""
+        out: list[list[float] | None] = [None] * len(texts)
+        todo: list[tuple[int, str]] = []
+        for i, text in enumerate(texts):
+            key = f"{self.settings.model_name}\x00{text}"
+            vec = self._pair_cache.get(key)
+            if vec is not None:
+                self._pair_cache.move_to_end(key)
+                out[i] = vec
+            else:
+                todo.append((i, key))
+        size = max(1, int(self.settings.batch_size))
+        for start in range(0, len(todo), size):
+            chunk = todo[start:start + size]
+            vecs = await self._embedder.embed([k.split("\x00", 1)[1] for _i, k in chunk])
+            if len(vecs) != len(chunk):
+                raise RuntimeError("embedding 返回条数与请求不一致")
+            for (i, key), vec in zip(chunk, vecs):
+                out[i] = vec
+                self._pair_cache[key] = vec
+                self._pair_cache.move_to_end(key)
+        while len(self._pair_cache) > _MAX_PAIR_CACHE:
+            self._pair_cache.popitem(last=False)
+        return [v for v in out if v is not None]
 
     def layout_of(self, platform_id: str) -> str:
         """`v2` / `legacy` / `missing`。

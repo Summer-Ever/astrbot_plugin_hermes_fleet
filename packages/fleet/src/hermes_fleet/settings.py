@@ -32,7 +32,8 @@ GROUPS: list[tuple[str, list[str]]] = [
                   "summarize_min_messages", "summarize_idle_hours",
                   "summarize_sessions_per_bot"]),
     ("记忆整理", ["consolidate_enabled", "consolidate_min_active",
-                  "consolidate_scopes_per_bot", "consolidate_max_merges"]),
+                  "consolidate_scopes_per_bot", "consolidate_max_merges",
+                  "consolidate_semantic", "consolidate_semantic_threshold"]),
     ("模型链", ["llm_provider_id", "llm_provider_ids", "llm_retry_times",
                "llm_retry_base_seconds", "llm_cooldown_seconds"]),
     ("记忆导出", ["export_enabled", "export_keep_days"]),
@@ -53,6 +54,7 @@ NEEDS_RELOAD: set[str] = {
     "summarize_idle_hours", "summarize_sessions_per_bot",
     "consolidate_enabled", "consolidate_min_active",
     "consolidate_scopes_per_bot", "consolidate_max_merges",
+    "consolidate_semantic", "consolidate_semantic_threshold",
     "llm_provider_id", "llm_provider_ids", "llm_retry_times",
     "llm_retry_base_seconds", "llm_cooldown_seconds",
 }

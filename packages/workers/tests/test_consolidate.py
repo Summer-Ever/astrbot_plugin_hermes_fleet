@@ -24,7 +24,7 @@ from hermes_contracts import (
 )
 from hermes_storage_sqlite import SqliteBotDb
 from hermes_workers import MemoryConsolidator, build_groups, similarity
-from hermes_workers.prompt import parse_decisions
+from hermes_workers.prompt import parse_decisions, parse_supersede
 
 
 class FakeLlm:
@@ -103,6 +103,31 @@ class TestPreview(Base):
         # 预览不写库：两条都还活跃
         self.assertEqual(len(await self.active()), 2)
 
+    async def test_手动预览不受自动阈值限制(self) -> None:
+        """自动阈值 30 条，但库里只有 20 条重复时，点预览也必须看得到。
+
+        这是真实事故：用户看到三条「希望被称呼为 X」，点预览却回
+        「0 组建议」，因为预览借用了自动整理的 min_active。
+        """
+        ids = await self.seed("用户希望被称呼为“阿漂”", "用户希望被称呼为阿漂")
+        llm = FakeLlm(json.dumps([
+            {"keep": ids[0], "merge": [ids[1]], "content": "用户希望被称呼为阿漂"},
+        ], ensure_ascii=False))
+        plan = await self.worker(llm, min_active=30).preview_bot(
+            self.BOT, memories=self.db.memories)
+        self.assertEqual(plan["scopes"], 1, "预览不该套用自动整理的条数阈值")
+        self.assertEqual(len(plan["plans"][0]["groups"]), 1)
+
+    async def test_手动执行同样绕过自动阈值(self) -> None:
+        ids = await self.seed("用户希望被称呼为“阿漂”", "用户希望被称呼为阿漂")
+        llm = FakeLlm(json.dumps([
+            {"keep": ids[0], "merge": [ids[1]], "content": "用户希望被称呼为阿漂"},
+        ], ensure_ascii=False))
+        out = await self.worker(llm, min_active=30).run_bot(
+            self.BOT, memories=self.db.memories, force=True)
+        self.assertEqual(out.merged, 1)
+        self.assertEqual(len(await self.active()), 1)
+
 
 class TestPairing(unittest.TestCase):
     """配对是召回：宁可多配，让模型否掉。"""
@@ -123,6 +148,192 @@ class TestPairing(unittest.TestCase):
     def test_groups_only_singletons_are_dropped(self) -> None:
         groups = build_groups(["用户喜欢喝乌龙茶", "用户住在杭州"])
         self.assertEqual(groups, [], "组里只有一条时没有合并对象，不该占模型调用")
+
+    def test_超过组上限时切块而不是整组丢弃(self) -> None:
+        """7 条以上同类重复必须仍能被整理。
+
+        旧实现用 `2 <= len(g) <= max_group_size` 过滤，超过 6 条的组会被
+        整体丢掉——「连聊十晚都在说同一件事」永远合不了，而且完全静默。
+        """
+        groups = build_groups(["用户喜欢吃烤肠"] * 8, max_group_size=6)
+        self.assertEqual(sorted(len(g) for g in groups), [2, 6])
+        self.assertEqual(sorted(i for g in groups for i in g), list(range(8)))
+
+    def test_外部语义候选对会并进同一张并查集(self) -> None:
+        """字面配不上、但外部确认是同一件事的两条，必须能成组。"""
+        groups = build_groups(
+            ["用户希望被称为哥哥", "用户希望助手称呼他为哥哥"],
+            extra_pairs=[(0, 1)],
+        )
+        self.assertEqual(sorted(groups[0]), [0, 1])
+
+    def test_越界的外部候选对不会炸(self) -> None:
+        groups = build_groups(["甲", "乙"], extra_pairs=[(0, 9), (5, 6), (0, 0)])
+        self.assertEqual(groups, [])
+
+
+class TestParseSupersede(unittest.TestCase):
+    def test_只接受候选里出现过的旧新对(self) -> None:
+        raw = '[{"old":1,"new":2},{"old":5,"new":6}]'
+        self.assertEqual(parse_supersede(raw, {(1, 2)}), [(1, 2)])
+
+    def test_倒挂与非法字段都丢掉(self) -> None:
+        raw = '[{"old":3,"new":1},{"old":"x","new":2}]'
+        self.assertEqual(parse_supersede(raw, {(1, 3), (1, 2)}), [])
+
+    def test_代码块包裹也能解析(self) -> None:
+        raw = '```json\n[{"old":1,"new":2}]\n```'
+        self.assertEqual(parse_supersede(raw, {(1, 2)}), [(1, 2)])
+
+
+class TestSupersedePass(Base):
+    """版本取代：另一条通道，和合并互不影响。"""
+
+    async def _add(self, content: str, kind: str) -> int:
+        m = await self.db.memories.add(Memory(
+            id=MemoryId(0), bot_id=self.BOT, content=content,
+            scope=MemoryScope.USER, visibility=Visibility.PRIVATE,
+            owner_id=self.OWNER, group_id="", kind=kind,
+            source="auto_summary", ts=self.now, updated_ts=self.now,
+        ))
+        return int(m.id)
+
+    async def test_共同经历不会被判成版本更新(self) -> None:
+        """真实误判：倾诉「喜欢你」被「发图惹生气」取代，必须挡住。"""
+        old = await self._add("用户突然说喜欢助手，两人确认了关系", "episode")
+        new = await self._add("助手因用户反复发表情包而生气，随后和好", "episode")
+
+        async def conflicts(texts):
+            return [(0, 1)]
+
+        llm = FakeLlm(json.dumps([{"old": old, "new": new}], ensure_ascii=False))
+        out = await self.worker(llm, conflict_pairs=conflicts).run_bot(
+            self.BOT, memories=self.db.memories, force=True)
+        self.assertEqual(out.superseded, 0)
+        self.assertEqual(llm.calls, [], "事件类根本不该送到模型面前")
+        self.assertEqual(len(await self.active()), 2)
+
+    async def test_长文本记录不参与取代(self) -> None:
+        old = await self._add("用户" + "旧" * 120, "fact")
+        new = await self._add("用户" + "新" * 120, "fact")
+
+        async def conflicts(texts):
+            return [(0, 1)]
+
+        llm = FakeLlm(json.dumps([{"old": old, "new": new}], ensure_ascii=False))
+        out = await self.worker(llm, conflict_pairs=conflicts).run_bot(
+            self.BOT, memories=self.db.memories, force=True)
+        self.assertEqual(out.superseded, 0)
+        self.assertEqual(llm.calls, [], "流程/事件长文不是属性，不该让模型判")
+
+    async def test_一条旧记忆只生成一个取代建议(self) -> None:
+        ids = await self.seed("用户今年尚未毕业", "阿漂刚毕业", "学位证拿到了")
+        async def conflicts(texts):
+            return [(0, 1), (0, 2)]
+
+        llm = FakeLlm(json.dumps([
+            {"old": ids[0], "new": ids[1]},
+            {"old": ids[0], "new": ids[2]},
+        ], ensure_ascii=False))
+        out = await self.worker(llm, conflict_pairs=conflicts).run_bot(
+            self.BOT, memories=self.db.memories, force=True)
+        self.assertEqual(out.superseded, 1, "一条旧记忆只能被一个版本取代")
+
+    async def test_模型判定新版本推翻旧版本(self) -> None:
+        ids = await self.seed("用户不喜欢吃烤肠", "阿漂觉得烤肠超级好吃")
+
+        async def conflicts(texts):
+            return [(0, 1)]
+
+        # 两条字面差异大，不会进合并分组，所以模型只被调用一次（取代判定）。
+        llm = FakeLlm(json.dumps(
+            [{"old": int(ids[0]), "new": int(ids[1])}], ensure_ascii=False))
+        out = await self.worker(llm, conflict_pairs=conflicts).run_bot(
+            self.BOT, memories=self.db.memories, force=True)
+        self.assertEqual(out.superseded, 1)
+        active = await self.active()
+        self.assertEqual(len(active), 1, "旧版本应从默认视图消失")
+        self.assertIn("超级好吃", active[0].content)
+        old = await self.db.memories.get(self.BOT, ids[0])
+        self.assertIn("不喜欢", old.content, "旧内容必须保留，供「以前」查询")
+
+    async def test_模型说没有推翻就什么都不改(self) -> None:
+        await self.seed("用户不喜欢吃烤肠", "阿漂觉得烤肠超级好吃")
+
+        async def conflicts(texts):
+            return [(0, 1)]
+
+        llm = FakeLlm("[]")
+        out = await self.worker(llm, conflict_pairs=conflicts).run_bot(
+            self.BOT, memories=self.db.memories, force=True)
+        self.assertEqual(out.superseded, 0)
+        self.assertEqual(len(await self.active()), 2)
+
+    async def test_冲突召回报错不影响整理(self) -> None:
+        await self.seed("用户不喜欢吃烤肠", "阿漂觉得烤肠超级好吃")
+
+        async def broken(texts):
+            raise RuntimeError("向量模型没起来")
+
+        llm = FakeLlm("[]")
+        out = await self.worker(llm, conflict_pairs=broken).run_bot(
+            self.BOT, memories=self.db.memories, force=True)
+        self.assertEqual(out.superseded, 0)
+        self.assertEqual(len(await self.active()), 2)
+
+    async def test_模型把旧新写反时拒绝执行(self) -> None:
+        ids = await self.seed("用户不喜欢吃烤肠", "阿漂觉得烤肠超级好吃")
+
+        async def conflicts(texts):
+            return [(0, 1)]
+
+        llm = FakeLlm(json.dumps(
+            [{"old": int(ids[1]), "new": int(ids[0])}], ensure_ascii=False))
+        out = await self.worker(llm, conflict_pairs=conflicts).run_bot(
+            self.BOT, memories=self.db.memories, force=True)
+        self.assertEqual(out.superseded, 0, "旧/新不能倒挂")
+        self.assertEqual(len(await self.active()), 2)
+
+
+class TestSemanticRecall(Base):
+    """语义召回是「加边」：默认开启，但字面配对必须始终兜底。"""
+
+    async def test_语义召回能合并字面认不出的改述(self) -> None:
+        ids = await self.seed("用户希望被称为哥哥", "用户希望助手称呼他为哥哥")
+        llm = FakeLlm(json.dumps([
+            {"keep": ids[0], "merge": [ids[1]], "content": "用户希望被称为哥哥"},
+        ], ensure_ascii=False))
+
+        async def semantic(texts):
+            return [(0, 1)]
+
+        out = await self.worker(llm, semantic_pairs=semantic).run_bot(
+            self.BOT, memories=self.db.memories, force=True)
+        self.assertEqual(out.merged, 1)
+        self.assertEqual(len(await self.active()), 1)
+
+    async def test_语义召回报错时退回字面配对(self) -> None:
+        ids = await self.seed("用户喜欢喝乌龙茶，尤其偏爱铁观音", "用户喜欢喝乌龙茶")
+        llm = FakeLlm(json.dumps([
+            {"keep": ids[0], "merge": [ids[1]], "content": "用户喜欢喝乌龙茶"},
+        ], ensure_ascii=False))
+        logs: list[str] = []
+
+        async def broken(texts):
+            raise RuntimeError("embedding 没起来")
+
+        out = await self.worker(llm, semantic_pairs=broken, log=logs.append).run_bot(
+            self.BOT, memories=self.db.memories, force=True)
+        self.assertEqual(out.merged, 1, "语义失败不能拖垮字面配对")
+        self.assertTrue(any("退回字面" in m for m in logs))
+
+    async def test_不传语义配对时行为与旧版一致(self) -> None:
+        await self.seed("用户希望被称为哥哥", "用户希望助手称呼他为哥哥")
+        llm = FakeLlm(json.dumps([]))
+        out = await self.worker(llm).run_bot(
+            self.BOT, memories=self.db.memories, force=True)
+        self.assertEqual(llm.calls, [], "配不出组就不该调用模型")
+        self.assertEqual(out.merged, 0)
 
     def test_known_limitation_pure_paraphrase_is_missed(self) -> None:
         """已知天花板：换掉全部字面用词的复述配不上对。

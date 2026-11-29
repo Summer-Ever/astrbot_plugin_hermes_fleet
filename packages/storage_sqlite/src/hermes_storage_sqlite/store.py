@@ -69,6 +69,7 @@ create table if not exists memories (
   ts          real not null,
   updated_ts  real not null default 0,
   merged_into integer not null default 0,
+  superseded_by integer not null default 0,
   hits        integer not null default 0,
   importance  real not null default 0,
   pinned      integer not null default 0
@@ -100,17 +101,17 @@ end;
 
 _COLS = (
     "id,bot_id,scope,visibility,owner_id,group_id,kind,source,"
-    "content,ts,updated_ts,merged_into,hits,importance,pinned"
+    "content,ts,updated_ts,merged_into,superseded_by,hits,importance,pinned"
 )
 # 插入时不含自增 id。不用 _COLS.replace('id,','') —— 那会把 bot_id、group_id
 # 里的 "id," 一起吃掉，变成 bot_scope 这种不存在的列名。
 _INSERT_COLS = (
     "bot_id,scope,visibility,owner_id,group_id,kind,source,"
-    "content,ts,updated_ts,merged_into,hits,importance,pinned"
+    "content,ts,updated_ts,merged_into,superseded_by,hits,importance,pinned"
 )
 _INSERT_SQL = (
     f"insert into memories({_INSERT_COLS}) "
-    f"values ({','.join('?' * 14)})"
+    f"values ({','.join('?' * 15)})"
 )
 
 
@@ -128,9 +129,10 @@ def _row_to_memory(r: tuple) -> Memory:
         ts=float(r[9]),
         updated_ts=float(r[10]),
         merged_into=int(r[11]),
-        hits=int(r[12]),
-        importance=float(r[13]),
-        pinned=bool(r[14]),
+        superseded_by=int(r[12]),
+        hits=int(r[13]),
+        importance=float(r[14]),
+        pinned=bool(r[15]),
     )
 
 
@@ -138,8 +140,8 @@ def _insert_row(m: Memory) -> tuple:
     return (
         str(m.bot_id), str(m.scope), str(m.visibility), m.owner_id or "",
         m.group_id or "", m.kind, m.source or "", m.content, m.ts,
-        m.updated_ts, int(m.merged_into), m.hits, m.importance,
-        1 if m.pinned else 0,
+        m.updated_ts, int(m.merged_into), int(m.superseded_by), m.hits,
+        m.importance, 1 if m.pinned else 0,
     )
 
 
@@ -174,8 +176,18 @@ class SqliteMemoryStore:
         )
         self._conn.row_factory = None
         self._conn.executescript(DDL)
+        self._migrate()
         self._pending: list[Memory] = []
         self._commit_every = commit_every
+
+    def _migrate(self) -> None:
+        """老库补列。`create table if not exists` 不会给已存在的表加字段，
+        而 v1 库已经在用户机器上跑着，必须原地迁移、不能要求重建。"""
+        cols = {str(r[1]) for r in
+                self._conn.execute("pragma table_info(memories)").fetchall()}
+        if "superseded_by" not in cols:
+            self._conn.execute(
+                "alter table memories add column superseded_by integer not null default 0")
 
     # ------------------------------------------------------------ 内部
 
@@ -334,9 +346,44 @@ class SqliteMemoryStore:
 
     # ------------------------------------------------------------ 读
 
+    async def mark_superseded(self, older: MemoryId, newer: MemoryId, *,
+                              at: float) -> bool:
+        """把旧记忆标记为「被新版本取代」。软操作：正文与 id 都保留。
+
+        拒绝三种情况：自环、旧行已不活跃（幂等返回 False）、新行本身也
+        已失效（否则链会指向一个查不到的节点）。
+        """
+        a, b = int(older), int(newer)
+        if a == b:
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                "select merged_into, superseded_by from memories where id=?",
+                (b,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"mark_superseded: 新版本 {b} 不存在")
+            if int(row[0]) != 0 or int(row[1]) != 0:
+                return False
+            self._conn.execute("begin immediate")
+            try:
+                cur = self._conn.execute(
+                    "update memories set superseded_by=?, updated_ts=? "
+                    "where id=? and merged_into=0 and superseded_by=0",
+                    (b, at, a),
+                )
+                n = int(cur.rowcount or 0)
+                self._conn.execute("commit")
+            except Exception:
+                self._conn.execute("rollback")
+                raise
+        return n > 0
+
     async def list_active(self, key: MemoryKey, *, limit: int,
                           after_id: int = 0) -> Sequence[Memory]:
-        where = ["bot_id=?", "merged_into=0", "id>?"]
+        # superseded_by=0：整理只处理「当前版本」。拿被取代的旧说法去配对，
+        # 会把「已经变了的事」重新拉回来合并，等于把历史抹掉。
+        where = ["bot_id=?", "merged_into=0", "superseded_by=0", "id>?"]
         args: list = [str(key.bot_id), int(after_id)]
         where.append("scope=?")
         args.append(str(key.scope))
@@ -369,7 +416,7 @@ class SqliteMemoryStore:
         cap = int(limit)
         sql = (
             f"select {_COLS} from memories where bot_id=? and owner_id=?"
-            " and merged_into=0 order by ts asc, id asc"
+            " and merged_into=0 and superseded_by=0 order by ts asc, id asc"
         )
         args: tuple = (str(bot_id), owner)
         if cap > 0:
@@ -381,7 +428,9 @@ class SqliteMemoryStore:
 
     async def search_candidates(self, key: MemoryKey, *, query: str,
                                 viewer: OwnerId, viewer_group: str,
-                                limit: int) -> Sequence[Memory]:
+                                limit: int,
+                                include_superseded: bool = False,
+                                ) -> Sequence[Memory]:
         """在库内粗排 top-k，返回已按 `can_read` 过滤的候选。
 
         两步：
@@ -395,6 +444,8 @@ class SqliteMemoryStore:
         lim = max(1, int(limit))
         pool = max(_POOL_MIN, lim * _POOL_FACTOR)
         q = (query or "").strip()
+        # 默认只看当前版本；「问以前」时才把被取代的旧说法放进来。
+        live = "" if include_superseded else " and superseded_by=0"
 
         rows: list[tuple] = []
         with self._lock:
@@ -402,7 +453,7 @@ class SqliteMemoryStore:
                 try:
                     rows = self._conn.execute(
                         f"select {_COLS} from memories "
-                        f"where bot_id=? and merged_into=0 and id in ("
+                        f"where bot_id=? and merged_into=0{live} and id in ("
                         f"  select rowid from mem_fts where mem_fts match ? "
                         f"  order by rank limit ?) ",
                         (str(key.bot_id), '"%s"' % q.replace('"', '""'), pool),
@@ -415,8 +466,8 @@ class SqliteMemoryStore:
                 have = {int(r[0]) for r in rows}
                 extra = self._conn.execute(
                     f"select {_COLS} from memories "
-                    f"where bot_id=? and merged_into=0 order by updated_ts desc, id desc "
-                    f"limit ?",
+                    f"where bot_id=? and merged_into=0{live} "
+                    f"order by updated_ts desc, id desc limit ?",
                     (str(key.bot_id), pool),
                 ).fetchall()
                 rows.extend(r for r in extra if int(r[0]) not in have)
@@ -436,7 +487,7 @@ class SqliteMemoryStore:
 
     async def count_active(self, bot_id: BotId, *, scope: str | None = None,
                            owner_id: str | None = None) -> int:
-        where = ["bot_id=?", "merged_into=0"]
+        where = ["bot_id=?", "merged_into=0", "superseded_by=0"]
         args: list = [str(bot_id)]
         if scope:
             where.append("scope=?")
@@ -533,7 +584,7 @@ class SqliteMemoryStore:
         with self._lock:
             rows = self._conn.execute(
                 "select scope, owner_id, group_id, count(*) from memories "
-                "where bot_id=? and merged_into=0 "
+                "where bot_id=? and merged_into=0 and superseded_by=0 "
                 "group by scope, owner_id, group_id having count(*)>=? "
                 "order by count(*) desc",
                 (str(bot_id), max(1, int(min_active))),

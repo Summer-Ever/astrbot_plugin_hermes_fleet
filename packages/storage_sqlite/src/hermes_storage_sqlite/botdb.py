@@ -559,7 +559,7 @@ class SqliteBotDb:
 
             return {
                 "memories": one(
-                    "select count(*) from memories where merged_into=0"),
+                    "select count(*) from memories where merged_into=0 and superseded_by=0"),
                 "resident": one("select count(*) from resident where content<>''"),
                 "messages": one("select count(*) from messages"),
                 "unsummarized": one(

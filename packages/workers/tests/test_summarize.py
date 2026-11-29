@@ -294,6 +294,62 @@ class TestFailureModes(Base):
         self.assertEqual(out.memories, 0, "内容完全相同的记忆不该写第二条")
         self.assertEqual(self.db.stats()["memories"], 1)
 
+    async def test_只差标点的记忆不算新记忆(self) -> None:
+        """`乌龙茶` 与 `「乌龙茶」` 是同一条。
+
+        实测一个库里同义条堆了四份，原因就是查重用了原样 `==`：标点差异
+        直接判成新记忆，每轮总结都再写一条。
+        """
+        await self.seed(2)
+        await self.run_bot(FakeLlm(json.dumps(
+            [{"kind": "preference", "content": "用户喜欢喝乌龙茶"}],
+            ensure_ascii=False)))
+        self.db._conn.execute("update messages set summarized=0")
+        out = await self.run_bot(FakeLlm(json.dumps(
+            [{"kind": "preference", "content": "用户喜欢喝「乌龙茶」"}],
+            ensure_ascii=False)))
+        self.assertEqual(out.memories, 0, "只差标点的同一条不该再写")
+        self.assertEqual(self.db.stats()["memories"], 1)
+
+
+class TestRoleplayKinds(Base):
+    """角色扮演需要的两类：共同经历（episode）与情绪节点（emotion）。"""
+
+    async def test_共同经历与情绪节点能落库(self) -> None:
+        await self.seed(2, sender="u1")
+        llm = FakeLlm(json.dumps([
+            {"kind": "episode", "importance": 4, "owner": "u1",
+             "content": "用户熬夜改稿，助手陪他聊到两点，他答应下次不硬撑"},
+            {"kind": "emotion", "importance": 3, "owner": "u1",
+             "content": "用户因为方案被否而挫败（4/5），聊完后缓和"},
+        ], ensure_ascii=False))
+        out = await self.run_bot(llm)
+        self.assertEqual(out.memories, 2)
+
+        rows = await self.db.memories.list_active(
+            MemoryKey(bot_id=self.BOT, scope=MemoryScope.USER, owner_id="u1"),
+            limit=10)
+        by_kind = {r.kind: r for r in rows}
+        self.assertIn("episode", by_kind, "episode 不能被降级成 fact")
+        self.assertIn("emotion", by_kind, "emotion 不能被降级成 fact")
+        self.assertAlmostEqual(by_kind["episode"].importance, 0.8)
+        self.assertAlmostEqual(by_kind["emotion"].importance, 0.6)
+
+    def test_重要度归一化与缺省(self) -> None:
+        got = parse_memories(json.dumps([
+            {"kind": "episode", "content": "一起看完了那部电影", "importance": 5},
+            {"kind": "emotion", "content": "因为输了比赛很失落", "importance": 99},
+            {"kind": "fact", "content": "没有打分的旧格式"},
+            {"kind": "fact", "content": "打分是脏数据", "importance": "abc"},
+        ], ensure_ascii=False))
+        self.assertEqual([g["importance"] for g in got], [1.0, 1.0, 0.0, 0.0])
+
+    def test_未知类型仍降级为事实(self) -> None:
+        got = parse_memories(json.dumps([
+            {"kind": "event", "content": "用户参加了朋友的婚礼"},
+        ], ensure_ascii=False))
+        self.assertEqual(got[0]["kind"], "fact")
+
 
 class TestInjectionGuard(Base):
     async def test_群友对总结模型的指令不进转录也不落库(self) -> None:

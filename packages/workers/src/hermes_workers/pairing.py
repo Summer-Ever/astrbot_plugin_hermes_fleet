@@ -41,7 +41,8 @@ DEFAULT_THRESHOLD = 0.40
 # 容易把「都有乌龙茶」当成「说的是同一件事」。
 MAX_GROUP_SIZE = 6
 
-_KEEP = re.compile(r"[\s，。！？、；：,.!?;:\"'“”‘’()（）\[\]【】<>《》~`\-—_/\\|]+")
+_KEEP = re.compile(
+    r"[\s，。！？、；：,.!?;:\"'“”‘’「」『』()（）\[\]【】<>《》~`\-—_/\\|]+")
 
 
 def normalize(text: str) -> str:
@@ -90,12 +91,16 @@ def build_groups(
     *,
     threshold: float = DEFAULT_THRESHOLD,
     max_group_size: int = MAX_GROUP_SIZE,
+    extra_pairs: Sequence[tuple[int, int]] = (),
 ) -> list[list[int]]:
     """把相似的条目聚成若干组，返回下标列表。
 
     用并查集而不是「按第一个元素贪心分组」：后者一旦遇到
     A~B、B~C、A!~C 的情况，结果取决于遍历顺序，同样的库跑两次分组不同，
     排查时会以为是模型不稳定。
+
+    `extra_pairs` 是外部（语义向量）召回的候选对，直接并进同一张并查集：
+    字面配对永远是**下限**，语义只是加边，不会替换或减少任何一组。
     """
     n = len(contents)
     parent = list(range(n))
@@ -119,15 +124,23 @@ def build_groups(
                 continue
             if similarity(contents[i], contents[j]) >= threshold:
                 union(i, j)
+    for i, j in extra_pairs:
+        if 0 <= i < n and 0 <= j < n and i != j:
+            union(i, j)
 
     buckets: dict[int, list[int]] = {}
     for i in range(n):
         buckets.setdefault(find(i), []).append(i)
 
-    groups = [
-        g for g in buckets.values()
-        if 2 <= len(g) <= max_group_size
-    ]
+    # 超过上限的组**切块**而不是整组丢弃：整组丢弃会让「同一个话题被反复
+    # 记录」（最该整理的形态，比如连聊十晚都在说同一件事）永远合不了，
+    # 而且完全静默——库里越积越多，用户只看到条数不降。
+    groups: list[list[int]] = []
+    for g in buckets.values():
+        for i in range(0, len(g), max_group_size):
+            chunk = g[i:i + max_group_size]
+            if len(chunk) >= 2:
+                groups.append(chunk)
     # 大的组先处理：它们通常是最该整理的重复堆
     groups.sort(key=len, reverse=True)
     return groups

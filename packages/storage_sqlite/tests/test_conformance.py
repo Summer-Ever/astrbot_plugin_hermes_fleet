@@ -8,12 +8,13 @@
 from __future__ import annotations
 
 import shutil
+import sqlite3
 import tempfile
 import unittest
 
 from hermes_contracts.clock import Clock, ManualClock
 from hermes_contracts.conformance import MemoryStoreConformance
-from hermes_contracts.conformance.fixtures import memory
+from hermes_contracts.conformance.fixtures import ALICE, BOT, key, memory
 from hermes_contracts.ids import MemoryId
 from hermes_contracts.ports import MemoryStore
 from hermes_storage_sqlite import SqliteMemoryStore
@@ -50,6 +51,84 @@ class TestMergeTargetGuard(unittest.IsolatedAsyncioTestCase):
         still = await self.store.get(src.bot_id, src.id)
         self.assertIsNotNone(still)
         self.assertTrue(still.is_active, "拒绝合并后源记忆必须仍然可见")
+
+
+class TestSupersede(unittest.IsolatedAsyncioTestCase):
+    """版本取代：旧内容必须留着，但默认不召回。"""
+
+    def setUp(self) -> None:
+        self.clock = ManualClock()
+        d = tempfile.mkdtemp(prefix="hss_sup_")
+        self.addCleanup(shutil.rmtree, d, True)
+        self.store = SqliteMemoryStore(f"{d}/mem.db", clock=self.clock)
+        self.addCleanup(self.store.close)
+
+    async def test_被取代的旧版本默认不可见但历史可查(self) -> None:
+        old = await self.store.add(memory(self.clock, content="用户不喜欢烤肠"))
+        new = await self.store.add(memory(
+            self.clock, content="用户超级喜欢吃烤肠", ts=self.clock.now() + 10))
+        self.assertTrue(await self.store.mark_superseded(
+            old.id, new.id, at=self.clock.now()))
+
+        active = await self.store.list_active(key(), limit=10)
+        ids = [int(m.id) for m in active]
+        self.assertIn(int(new.id), ids)
+        self.assertNotIn(int(old.id), ids, "旧版本不该出现在整理/管理列表")
+        self.assertEqual(await self.store.count_active(BOT), 1)
+
+        q = "烤肠"
+        current = await self.store.search_candidates(
+            key(), query=q, viewer=ALICE, viewer_group="", limit=10)
+        self.assertNotIn(int(old.id), [int(m.id) for m in current])
+
+        history = await self.store.search_candidates(
+            key(), query=q, viewer=ALICE, viewer_group="", limit=10,
+            include_superseded=True)
+        self.assertIn(int(old.id), [int(m.id) for m in history])
+
+        kept = await self.store.get(BOT, old.id)
+        self.assertIsNotNone(kept)
+        self.assertEqual(int(kept.superseded_by), int(new.id))
+        self.assertIn("不喜欢", kept.content, "旧内容绝不能丢，要能回答「以前」")
+
+    async def test_自环与已失效的目标都拒绝(self) -> None:
+        a = await self.store.add(memory(self.clock, content="A"))
+        b = await self.store.add(memory(self.clock, content="B"))
+        self.assertFalse(await self.store.mark_superseded(a.id, a.id, at=0))
+
+        await self.store.mark_superseded(a.id, b.id, at=0)
+        # 幂等：重复标记不再生效
+        self.assertFalse(await self.store.mark_superseded(a.id, b.id, at=0))
+        # 不能把条目的新版本指向一个已经失效的节点
+        c = await self.store.add(memory(self.clock, content="C"))
+        self.assertFalse(await self.store.mark_superseded(c.id, a.id, at=0))
+
+    async def test_老库自动补列(self) -> None:
+        d = tempfile.mkdtemp(prefix="hss_mig_")
+        self.addCleanup(shutil.rmtree, d, True)
+        path = f"{d}/old.db"
+        conn = sqlite3.connect(path)
+        conn.executescript("""
+        create table memories (
+          id integer primary key autoincrement, bot_id text not null,
+          scope text not null, visibility text not null,
+          owner_id text not null default '', group_id text not null default '',
+          kind text not null default 'fact', source text not null default '',
+          content text not null, ts real not null,
+          updated_ts real not null default 0, merged_into integer not null default 0,
+          hits integer not null default 0, importance real not null default 0,
+          pinned integer not null default 0);
+        insert into memories(bot_id,scope,visibility,owner_id,content,ts)
+          values ('bot_alpha','user','private','alice','老记忆',1.0);
+        """)
+        conn.commit()
+        conn.close()
+
+        store = SqliteMemoryStore(path, clock=self.clock)
+        self.addCleanup(store.close)
+        rows = await store.list_active(key(), limit=10)
+        self.assertEqual([m.content for m in rows], ["老记忆"])
+        self.assertEqual(rows[0].superseded_by, 0)
 
 
 if __name__ == "__main__":

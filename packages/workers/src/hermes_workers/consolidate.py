@@ -32,6 +32,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -50,14 +51,26 @@ from hermes_contracts.models import ChatMessage
 from .pairing import DEFAULT_THRESHOLD, MAX_GROUP_SIZE, build_groups
 from .prompt import (
     CONSOLIDATE_PROMPT,
+    SUPERSEDE_PROMPT,
     build_listing,
+    build_supersede_listing,
     looks_like_complete_array,
     parse_decisions,
+    parse_supersede,
 )
 
 # 一个作用域有多少条记忆才值得整理。太低的阈值会让整理频繁打扰模型，
 # 而两三条记忆之间的「重复」往往只是表述不同，合并没有收益。
 DEFAULT_MIN_ACTIVE = 30
+
+
+# 版本取代只对「稳定属性」成立：共同经历（episode）和情绪（emotion）是
+# 发生过的事，两条再相似也不是同一槽位的两个取值。实测把它们交给模型，
+# 会让「倾诉喜欢你」被「发图惹生气」取代。
+_STABLE_KINDS = frozenset({"fact", "preference", "profile"})
+# 长文本几乎都是流程/事件记录；真正的属性更新都很短（实测偏好 ≤54 字、
+# 档案 ≤71 字，而误判样本是 255/429 字）。
+_MAX_SUPERSEDE_CHARS = 100
 
 
 @dataclass
@@ -66,6 +79,7 @@ class ConsolidateOutcome:
     scopes_done: int = 0
     groups: int = 0
     merged: int = 0
+    superseded: int = 0
     failures: int = 0
     skipped: int = 0
     last_error: str = ""
@@ -75,6 +89,7 @@ class ConsolidateOutcome:
         self.scopes_done += other.scopes_done
         self.groups += other.groups
         self.merged += other.merged
+        self.superseded += other.superseded
         self.failures += other.failures
         self.skipped += other.skipped
         if other.last_error:
@@ -88,6 +103,8 @@ class ConsolidateOutcome:
              f"合并 {self.merged} 条记忆")
         if self.groups:
             s += f"（{self.groups} 组）"
+        if self.superseded:
+            s += f"，更新 {self.superseded} 条旧记忆"
         if self.skipped:
             s += f"，跳过 {self.skipped} 个（条数未增长）"
         if self.failures:
@@ -113,9 +130,24 @@ class MemoryConsolidator:
         max_merges: int = 20,
         max_tokens: int = 800,
         max_scopes: int = 4,
+        semantic_pairs: Callable[[Sequence[str]], Awaitable[Sequence[tuple[int, int]]]]
+        | None = None,
+        # 冲突候选是**另一条通道**：它返回「高相似但极性相反」的对，
+        # 交给模型判「新的有没有推翻旧的」。不能混进合并分组——那些对
+        # 正是被极性粗筛挡在合并之外的，混进去就会把「喜欢/讨厌」并成一条。
+        conflict_pairs: Callable[[Sequence[str]], Awaitable[Sequence[tuple[int, int]]]]
+        | None = None,
+        max_conflicts: int = 10,
+        log: Callable[[str], None] | None = None,
     ) -> None:
         self.llm = llm
         self._now = now
+        # 语义召回是**加边**不是替代：不传（或传了但返回空/报错）时，行为
+        # 与纯字面配对完全一致。编排层据此实现「默认语义、字面兜底」。
+        self.semantic_pairs = semantic_pairs
+        self.conflict_pairs = conflict_pairs
+        self.max_conflicts = max(1, int(max_conflicts))
+        self._log = log or (lambda _msg: None)
         self.min_active = max(2, int(min_active))
         self.growth = max(1, int(growth))
         self.cooldown = max(60.0, float(cooldown))
@@ -141,8 +173,13 @@ class MemoryConsolidator:
         force: bool = False,
     ) -> ConsolidateOutcome:
         out = ConsolidateOutcome()
+        # force 是「人主动点的」：命令、管理台的执行按钮。这时不能套
+        # 「攒够多少条才值得整理」的自动阈值——用户库里只有 20 条重复，
+        # 点了按钮却回「没有达到阈值的作用域」，等于功能坏了。
+        # 自动整理（force=False）仍守 min_active，控制模型调用量。
+        floor = 2 if force else self.min_active
         try:
-            scopes = await memories.list_scopes(bot_id, min_active=self.min_active)
+            scopes = await memories.list_scopes(bot_id, min_active=floor)
         except Exception as exc:
             out.failures += 1
             out.last_error = f"枚举作用域失败：{exc}"
@@ -154,7 +191,8 @@ class MemoryConsolidator:
                 out.skipped += 1
                 continue
             try:
-                merged, groups = await self.consolidate_scope(key, count=count, memories=memories)
+                merged, groups, superseded = await self.consolidate_scope(
+                    key, count=count, memories=memories)
             except Exception as exc:
                 # 单个作用域失败不影响其他作用域：某个人的库里有格式异常的
                 # 记忆，不该让其余上千人永远得不到整理。
@@ -167,6 +205,7 @@ class MemoryConsolidator:
             out.scopes_done += 1
             out.groups += groups
             out.merged += merged
+            out.superseded += superseded
         return out
 
     async def consolidate_scope(
@@ -175,27 +214,36 @@ class MemoryConsolidator:
         *,
         count: int,
         memories: MemoryStore,
-    ) -> tuple[int, int]:
-        """整理一个作用域，返回 `(合并条数, 处理的组数)`。"""
+    ) -> tuple[int, int, int]:
+        """整理一个作用域，返回 `(合并条数, 处理的组数, 版本取代条数)`。"""
         decided = await self._decide(key, count=count, memories=memories)
         if decided is None:
-            self._mark(key, count)
-            return 0, 0
-        by_id, decisions, allowed = decided
-        merged = await self._apply(
-            decisions, by_id=by_id, allowed=allowed, memories=memories)
+            merged, groups = 0, 0
+        else:
+            by_id, decisions, allowed = decided
+            merged = await self._apply(
+                decisions, by_id=by_id, allowed=allowed, memories=memories)
+            groups = len(decisions)
+        # 冲突取代放在合并之后：先并掉「同一件事说了两遍」，剩下的才是
+        # 真正的不同版本，此时再判「新的有没有推翻旧的」误判更少。
+        superseded, _plans = await self._supersede(key, memories=memories, apply=True)
         self._mark(key, count)
-        return merged, len(decisions)
+        return merged, groups, superseded
 
     async def preview_bot(self, bot_id: BotId, *, memories: MemoryStore) -> dict:
         """只读预览：调模型判断该并哪些，但一条都不写。
 
         与 `run_bot` 共用 `_decide()`，保证「预览看到的组」＝「执行时会处理
         的组」。不看条数增长与冷却：预览是用户当下主动要求的。
+
+        `min_active` 固定取 2 而不是 `self.min_active`：预览是管理台按钮，
+        一个只有十几条记忆的账号也需要能整理。套用 30 条的自动阈值会显示
+        「0 组建议」，而库里明明躺着三条「希望被称呼为 X」。
         """
-        scopes = await memories.list_scopes(bot_id, min_active=self.min_active)
+        scopes = await memories.list_scopes(bot_id, min_active=2)
+        examined = list(scopes)[: self.max_scopes]
         plans: list[dict] = []
-        for key, count in list(scopes)[: self.max_scopes]:
+        for key, count in examined:
             raw_scope = getattr(key, "scope", "")
             plan = {
                 # 枚举在 3.11+ 的 str() 是「MemoryScope.USER」，页面要原始值。
@@ -204,15 +252,20 @@ class MemoryConsolidator:
                 "group_id": str(key.group_id or ""),
                 "active": int(count),
                 "groups": [],
+                "supersede": [],
                 "error": "",
             }
             try:
                 plan["groups"] = await self.preview_scope(
                     key, count=count, memories=memories)
+                _, plan["supersede"] = await self._supersede(
+                    key, memories=memories, apply=False)
             except Exception as exc:
                 plan["error"] = str(exc)
             plans.append(plan)
-        return {"scopes": len(scopes), "plans": plans}
+        # 报「真正检查了几个」而不是「库里一共有几个」：后者被 max_scopes
+        # 截断时会让页面写「检查 10 个」，实际只问了 2 个。
+        return {"scopes": len(examined), "plans": plans}
 
     async def preview_scope(
         self,
@@ -248,6 +301,109 @@ class MemoryConsolidator:
             active.difference_update(sources)
         return plan
 
+    @staticmethod
+    def _supersedable(m: Any) -> bool:
+        """能不能参与「版本取代」：只有简短、稳定的属性事实可以。"""
+        return (str(getattr(m, "kind", "") or "") in _STABLE_KINDS
+                and len(str(getattr(m, "content", "") or "")) <= _MAX_SUPERSEDE_CHARS)
+
+    async def _supersede(
+        self,
+        key: MemoryKey,
+        *,
+        memories: MemoryStore,
+        apply: bool,
+    ) -> tuple[int, list[dict]]:
+        """判「新版本是否推翻旧版本」，可选落库。返回 `(生效条数, 预览清单)`。
+
+        与合并是两条独立通道：合并处理「同一件事说两遍」，取代处理
+        「这件事变了」。后者的候选来自语义层的高相似+极性相反对，所以
+        它不会进入合并分组，也就不会出现「把喜欢和讨厌并成一条」。
+        """
+        if self.conflict_pairs is None:
+            return 0, []
+        try:
+            items = [m for m in await memories.list_active(key, limit=self.scan_limit)
+                     if m.is_active]
+        except Exception as exc:  # noqa: BLE001 — 取代是增强，读失败不能拖垮整理
+            self._log(f"[hermes_fleet] 版本取代读取失败，跳过：{type(exc).__name__}: {exc}")
+            return 0, []
+        if len(items) < 2:
+            return 0, []
+        try:
+            raw = list(await self.conflict_pairs([m.content for m in items]))
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"[hermes_fleet] 冲突候选召回失败，跳过版本取代："
+                      f"{type(exc).__name__}: {exc}")
+            return 0, []
+
+        allowed: set[tuple[int, int]] = set()
+        listed_old: set[int] = set()
+        listing: list[tuple[int, str, int, str]] = []
+        for i, j in raw:
+            if not (0 <= int(i) < len(items) and 0 <= int(j) < len(items)) or i == j:
+                continue
+            first, second = items[int(i)], items[int(j)]
+            # 旧/新按 id 定：id 单调递增，比较 id 比比较时间戳可靠
+            # （总结写入的 updated_ts 可能为 0）。
+            old, new = (first, second) if int(first.id) < int(second.id) else (second, first)
+            if int(old.id) == int(new.id):
+                continue
+            if not self._supersedable(old) or not self._supersedable(new):
+                continue
+            # 一条旧记忆只能被一个版本取代。同一批候选里若出现多个「新」，
+            # 取排在最前的那个（反义优先、余弦更高），避免预览里 #34 同时
+            # 被 #37 和 #41 取代这种自相矛盾的建议。
+            if int(old.id) in listed_old:
+                continue
+            pair = (int(old.id), int(new.id))
+            if pair in allowed:
+                continue
+            allowed.add(pair)
+            listed_old.add(pair[0])
+            listing.append((pair[0], old.content, pair[1], new.content))
+            if len(listing) >= self.max_conflicts:
+                break
+        if not allowed:
+            return 0, []
+
+        try:
+            result = await self.llm.complete(
+                [
+                    ChatMessage(role="system", content=SUPERSEDE_PROMPT),
+                    ChatMessage(role="user", content=build_supersede_listing(listing)),
+                ],
+                purpose="consolidate",
+                max_tokens=self.max_tokens,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"[hermes_fleet] 版本取代判定失败，本轮跳过："
+                      f"{type(exc).__name__}: {exc}")
+            return 0, []
+        if not looks_like_complete_array(result.text):
+            # 截断的输出可能只包含半条决策，照它执行等于随机隐藏记忆。
+            self._log("[hermes_fleet] 版本取代输出不完整，本轮跳过")
+            return 0, []
+
+        decided = parse_supersede(result.text, allowed)
+        by_id = {int(m.id): m for m in items}
+        plans: list[dict] = []
+        applied = 0
+        for old_id, new_id in decided:
+            plans.append({
+                "old": {"id": old_id, "content": by_id[old_id].content},
+                "new": {"id": new_id, "content": by_id[new_id].content},
+            })
+            if not apply:
+                continue
+            try:
+                if await memories.mark_superseded(
+                        MemoryId(old_id), MemoryId(new_id), at=self._now()):
+                    applied += 1
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"[hermes_fleet] 写入版本取代失败 {old_id}->{new_id}：{exc}")
+        return applied, plans
+
     async def _decide(
         self,
         key: MemoryKey,
@@ -264,10 +420,24 @@ class MemoryConsolidator:
         if len(items) < 2:
             return None
 
+        contents = [m.content for m in items]
+        extra: Sequence[tuple[int, int]] = ()
+        if self.semantic_pairs is not None:
+            try:
+                extra = list(await self.semantic_pairs(contents))
+            except Exception as exc:
+                # 语义配对失败（模型没起来、超时、维度不对）不能让整理停摆：
+                # 记一行，退回纯字面配对。
+                self._log(
+                    f"[hermes_fleet] 语义配对失败，退回字面配对："
+                    f"{type(exc).__name__}: {exc}")
+                extra = ()
+
         groups = build_groups(
-            [m.content for m in items],
+            contents,
             threshold=self.threshold,
             max_group_size=self.max_group_size,
+            extra_pairs=extra,
         )
         if not groups:
             return None

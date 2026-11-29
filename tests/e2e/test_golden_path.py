@@ -92,6 +92,12 @@ class GoldenPathTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("乌龙茶", found)
         self.assertNotEqual(found, "没有找到相关记忆。")
 
+        # 检索必须留痕，且要进管理台「向量模型 → 运行日志」那一份缓冲
+        log_lines = [row["line"] for row in self.plugin.local_embed.logs()]
+        self.assertTrue(
+            any("检索" in x and "mode=classic" in x for x in log_lines),
+            f"检索应当留下日志，实际最后几行：{log_lines[-5:]}")
+
         # 删除：编号来自检索结果
         ids = re.findall(r"#(\d+)", found)
         self.assertTrue(ids, f"检索结果里应有记忆编号，实际：{found!r}")

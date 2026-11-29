@@ -45,6 +45,42 @@ class FleetTestBase(unittest.IsolatedAsyncioTestCase):
         return await self.svc.scene(bot, sender, gid, is_group=True)
 
 
+class TestSupersededRecall(FleetTestBase):
+    """旧说法默认不出现；问「以前」时必须能翻出来。"""
+
+    async def _two_versions(self):
+        from hermes_contracts.ids import MemoryKey, MemoryScope
+
+        scene = await self.private("qq-01", "u1")
+        await self.svc.save(scene, "用户不喜欢吃烤肠")
+        await self.svc.save(scene, "用户超级喜欢吃烤肠")
+        key = MemoryKey(bot_id=scene.bot_id, scope=MemoryScope.USER,
+                        owner_id=str(scene.owner_id), group_id="")
+        rows = list(await self.svc._db(scene).memories.list_active(key, limit=10))
+        rows.sort(key=lambda m: int(m.id))
+        await self.svc._db(scene).memories.mark_superseded(
+            rows[0].id, rows[-1].id, at=rows[-1].ts)
+        return scene
+
+    async def test_默认只召回当前版本(self) -> None:
+        scene = await self._two_versions()
+        hit = await self.svc.search(scene, "烤肠")
+        self.assertIn("超级喜欢", hit)
+        self.assertNotIn("不喜欢", hit, "被取代的旧说法不能当成现状注入")
+
+    async def test_问以前才带上历史版本(self) -> None:
+        scene = await self._two_versions()
+        hit = await self.svc.search(scene, "我以前是不是不喜欢吃烤肠")
+        self.assertIn("超级喜欢", hit)
+        self.assertIn("以前说过", hit)
+        self.assertIn("不喜欢", hit, "历史问句要能翻出旧版本，角色才答得上「以前」")
+
+    def test_历史意图识别(self) -> None:
+        self.assertTrue(MemoryService._is_history_query("我以前说过什么"))
+        self.assertTrue(MemoryService._is_history_query("上次那家店叫什么"))
+        self.assertFalse(MemoryService._is_history_query("我今天吃什么"))
+
+
 class TestCrossBotIsolation(FleetTestBase):
     async def test_cross_bot_isolation(self) -> None:
         """A 号的记忆在 B 号完全不可见——连检索都进不去。"""
@@ -285,6 +321,37 @@ class TestRecallPoolGuard(FleetTestBase):
         # 这里只断言「不抛异常」：60 条同质记忆会让 idf 触底、软门控把结果
         # 全滤掉，返回空串是预期行为；回归点是以前会直接 ValueError。
         self.assertIsInstance(await svc.search(s, "乌龙茶"), str)
+
+
+class TestSearchLogging(FleetTestBase):
+    """检索必须留痕：没有日志时，「它说没有记录」只能靠猜是哪一环空了。"""
+
+    async def test_命中时记下模式与条数(self) -> None:
+        lines: list[str] = []
+        svc = MemoryService(self.reg, search_log=lines.append)
+        s = await svc.scene("qq-01", "u1", "", is_group=False)
+        await svc.save(s, "用户喜欢喝乌龙茶")
+        await svc.search(s, "乌龙茶")
+        self.assertEqual(len(lines), 1, "一次检索只记一行")
+        self.assertIn("mode=classic", lines[0])
+        self.assertIn("→ 1 条", lines[0])
+        self.assertIn("乌龙茶", lines[0])
+
+    async def test_没命中也能从日志看出来(self) -> None:
+        lines: list[str] = []
+        svc = MemoryService(self.reg, search_log=lines.append)
+        s = await svc.scene("qq-01", "u1", "", is_group=False)
+        await svc.search(s, "根本不存在的东西")
+        self.assertIn("→ 0 条", lines[-1])
+
+    async def test_日志出口自己出错不影响检索(self) -> None:
+        def boom(_line: str) -> None:
+            raise RuntimeError("日志坏了")
+
+        svc = MemoryService(self.reg, search_log=boom)
+        s = await svc.scene("qq-01", "u1", "", is_group=False)
+        await svc.save(s, "用户喜欢喝乌龙茶")
+        self.assertIn("乌龙茶", await svc.search(s, "乌龙茶"))
 
 
 if __name__ == "__main__":

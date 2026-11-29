@@ -895,19 +895,23 @@ class FleetWebAPI:
         elapsed = time.time() - started
         groups = sum(len(p["groups"]) for p in plan["plans"])
         merges = sum(len(g["merge"]) for p in plan["plans"] for g in p["groups"])
+        supersedes = sum(len(p.get("supersede") or []) for p in plan["plans"])
         logger.info(
             f"[hermes_fleet] 整理预览完成：{pid}，{plan['scopes']} 个作用域 → "
-            f"{groups} 组 / {merges} 条可并，用时 {elapsed:.1f}s（未写库）")
+            f"{groups} 组 / {merges} 条可并 / {supersedes} 条旧说法待更新，"
+            f"用时 {elapsed:.1f}s（未写库）")
         return json_response({
             "platform_id": pid,
             "scopes": plan["scopes"],
             "plans": plan["plans"],
             "groups": groups,
             "merges": merges,
+            "supersedes": supersedes,
             "elapsed_ms": int(elapsed * 1000),
             "log": [
-                f"检查 {plan['scopes']} 个达到阈值的作用域",
+                f"检查 {plan['scopes']} 个作用域（手动预览不受自动整理条数阈值限制）",
                 f"模型给出 {groups} 组合并建议（共 {merges} 条会被并掉）",
+                f"{supersedes} 条旧说法会被标记为「已被更新」（内容保留，默认不再召回）",
                 f"用时 {elapsed:.1f}s；预览不写库",
             ],
         })

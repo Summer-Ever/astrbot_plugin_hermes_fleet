@@ -229,6 +229,20 @@
     "description": "单个作用域每轮最多合并几条",
     "hint": "这是保险丝：模型偶尔会把整库判成重复。设小一点，宁可分几轮慢慢合，也不要一次并掉几十条。"
   },
+  "consolidate_semantic": {
+    "type": "bool",
+    "default": true,
+    "description": "用向量召回语义重复（推荐）",
+    "hint": "字面相似度认不出「换一种说法」的重复，向量能做到。它只负责多找候选，最终合不合并仍由模型判断；向量模型未启动或出错时自动退回字面配对。关掉则完全按字面比对。"
+  },
+  "consolidate_semantic_threshold": {
+    "type": "float",
+    "default": 0.86,
+    "description": "语义配对的余弦门槛",
+    "hint": "越高越保守（漏合并多、错合并少）。bge-small-zh 实测真重复约 0.88～0.90，反义句也有 0.88，所以这里只做候选召回，语义相反的一对会被否定词粗筛掉、剩余的交给模型判定。",
+    "min": 0.5,
+    "max": 1.0
+  },
   "export_enabled": {
     "type": "bool",
     "default": true,

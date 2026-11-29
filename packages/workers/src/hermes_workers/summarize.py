@@ -50,6 +50,7 @@ from hermes_contracts import (
 )
 from hermes_contracts.models import ChatMessage
 
+from .pairing import normalize
 from .prompt import (
     BATCH_LIMIT,
     SUMMARY_PROMPT,
@@ -352,6 +353,9 @@ class SessionSummarizer:
             kind=str(entry.get("kind") or "fact"),
             source="auto_summary",
             ts=self._now(),
+            # 模型给的重要度（parse 时已归一化到 0~1）。没打分就是 0，
+            # 与旧数据的默认值一致；当前召回默认档还不读它，先如实落库。
+            importance=float(entry.get("importance") or 0.0),
         ))
         return True
 
@@ -379,13 +383,17 @@ class SessionSummarizer:
             group_id="" if owner else group_id,
         )
         try:
+            # 用归一化后的文本做查询与比对：`用户希望被称呼为阿漂` 与
+            # `用户希望被称呼为“阿漂”` 只差标点，原样 `==` 认不出，于是每轮
+            # 总结都会再写一条——实测一个库里同义条堆了四份。
+            flat = normalize(content) or content
             hits = await memories.search_candidates(
                 key,
-                query=content[:60],
+                query=flat[:60],
                 viewer=owner or OwnerId(""),
                 viewer_group=group_id,
                 limit=5,
             )
         except Exception:
             return False  # 查重失败不阻塞写入，重复的代价小于丢失
-        return any(h.content.strip() == content for h in hits)
+        return any(normalize(h.content) == normalize(content) for h in hits)
