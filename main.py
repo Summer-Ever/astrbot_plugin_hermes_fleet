@@ -668,13 +668,16 @@ class HermesFleet(Star):
 
     @filter.llm_tool(name="search_memory")
     async def tool_search_memory(self, event: AstrMessageEvent, query: str) -> str:
-        """检索这个机器人账号保存的长期记忆。用户问「你记得吗 / 我之前说过什么 / 我的偏好是什么」时，先调用本工具核实再回答。
+        """
+        检索本账号保存的归档记忆。用户问「你记得吗 / 我之前说过什么 / 我的偏好是什么」时，先查再答。
 
-        检索不到就如实说没有记录，不要据此断言「记忆被清空了」——本工具只覆盖归档记忆，每轮注入的常驻设定不在其中。
+        查不到就如实说没记录，别断言「记忆被清空」；每轮注入的常驻设定不在归档里。
 
         Args:
-            query (string): 检索关键词，用一两个区分度高的词。没命中就换词再搜一次，不要把一长串词塞进同一次查询（会稀释相关性）
-        """
+        query (string): 一两个区分度高的词。没命中就换词再查，别把一长串词塞进同一次查询
+
+
+    """
         scene = await self.svc.scene(**self._scene_args(event))
         text = await self.svc.search(scene, str(query or ""))
         return text or "没有找到相关记忆。"
@@ -682,15 +685,17 @@ class HermesFleet(Star):
     @filter.llm_tool(name="save_memory")
     async def tool_save_memory(self, event: AstrMessageEvent, content: str,
                                kind: str = "fact") -> str:
-        """把值得长期记住的事存成归档记忆（自动归属到当前发言用户）。
+        """
+        存一条归档记忆：具体事件、经历、一次性事实（如「上周去了杭州」）。只按需检索，不每轮带上。
 
-        归档记忆需要时由 search_memory 检索，不会每轮自动带上。
-        「每轮都用得上」的稳定信息（怎么称呼他、他是谁、偏好与忌讳、回复风格、规则）不要用本工具，那是常驻词条的事，用 update_resident 维护。
+        每轮都用得上的稳定信息（称呼、自我设定、用户画像、偏好、风格、规则）不要用它，改用 update_resident；kind 传 preference 或 profile 会被退回。
 
         Args:
-            content (string): 记忆内容，一句简洁的话
-            kind (string): 类型，fact/preference/profile/summary 之一
-        """
+        content (string): 记忆内容，一句简洁的话
+        kind (string): fact 或 summary
+
+
+    """
         scene = await self.svc.scene(**self._scene_args(event))
         text = str(content or "").strip()
         if not text:
@@ -701,35 +706,21 @@ class HermesFleet(Star):
     @filter.llm_tool(name="update_resident")
     async def tool_update_resident(self, event: AstrMessageEvent, block: str,
                                    text: str) -> str:
-        """整段改写一个常驻词条（传空文本 = 清空该词条）。
+        """
+        整段改写一个常驻词条（传空文本 = 清空该词条）。常驻每轮注入，八个词条各记什么别写串：
+        address 用户希望被怎么称呼；assistant 你自己的设定（名字、身份、语气）；user 用户的客观信息；preference 用户的喜好与忌讳；
+        style 回复风格要求；style_examples 用户给的口吻示例（只学句式语气，里面的人名地名不当事实）；rules 禁止事项。
 
-        常驻是六个词条的纯文本，每轮都注入。六个词条各记谁的信息，别写串：
-        - address：**你对用户的称呼**（用户希望被怎么叫），不是你的名字；
-        - assistant：**你自己的设定**（名字、身份、语气），不是用户的信息；
-        - user：用户的客观信息（年龄、城市、职业、经历）；
-        - preference：用户的喜好与忌讳；
-        - style：用户希望你用什么风格回复；
-        - rules：明确的禁止事项。
-
-        本工具用新文本**整段覆盖**该词条——词条没有编号、没有「一条一条」，
-        要改哪句话，就在现文基础上把那句话改掉后整段写回。
-
-        什么时候该调用——判据是「哪句话更新」，不是「用户有没有说『记住』」：
-        1. 用户要求记住、修改或忘掉某条稳定信息（「以后叫我阿明」「别记着我不吃辣」）；
-        2. 用户说到的现状与某个词条对不上（词条写杭州、他说现在在深圳；词条写在读、
-           他说已入职）——以他这次说的为准，改写那一条，不要让新旧两种说法并存；
-        3. 同一件事他这次说得更具体（从「养猫」到「养了两只布偶」）。
-        第 2 条是最常漏的：用户只是随口聊天，没有任何「记住」的字样，但画像已经过时了。
-        注入块里出现 [本轮] 提醒时，就是系统认为本轮涉及第 2 种情况，按它指的词条去核对。
-
-        用户没提的事不要擅自改写常驻——后台总结碰不到常驻，你也不代替用户做主。
-
-        词条按场景隔离：私聊改的是私聊那套，群里改的是本群那套，互不影响。
+        用新文本整段覆盖，不存在「追加一条」。调用判据是「哪句话更新」，不是用户说没说「记住」：
+        ① 要求记住、修改或忘掉某条稳定信息；② 他说的现状与词条不符（写杭州、他说在深圳）——以本轮为准改写那一条，不要让新旧两种说法并存；③ 同一件事说得更具体。
+        注入块出现 [本轮] 就是在提示第 ② 类，按它指的词条核对。用户没提的不要擅自改写；词条按场景隔离（私聊与各群各一套）。
 
         Args:
-            block (string): 词条名，六选一——address（怎么称呼用户）/assistant（你的自我设定）/user（用户的客观信息）/preference（用户的偏好与忌讳）/style（回复风格要求）/rules（规则与避雷）。中文标签也认
-            text (string): 该词条的完整新文本（整段替换，不是追加）；空文本 = 清空该词条
-        """
+        block (string): 词条名 address/assistant/user/preference/style/style_examples/rules，中文标签也认
+        text (string): 该词条的完整新文本（整段替换，不是追加）；空文本 = 清空该词条
+
+
+    """
         scene = await self.svc.scene(**self._scene_args(event))
         # 「亲密关系与情感表达」故意不在本工具的可维护范围内：模型最容易把
         # 「这轮聊得热络」误判成「关系变了」，自作主张改写。它只由用户用
@@ -762,13 +753,14 @@ class HermesFleet(Star):
 
     @filter.llm_tool(name="forget_memory")
     async def tool_forget_memory(self, event: AstrMessageEvent, memory_id: int) -> str:
-        """删掉一条归档记忆。用户明确要求「忘掉这件事 / 别记着这个」时使用。
-
-        编号来自 search_memory 的结果（形如 #12）。
+        """
+        删掉一条归档记忆。用户明确要求「忘掉这件事」时使用；编号来自 search_memory 的结果（形如 #12）。
 
         Args:
-            memory_id (number): 要删除的记忆编号
-        """
+        memory_id (number): 要删除的记忆编号
+
+
+    """
         scene = await self.svc.scene(**self._scene_args(event))
         if await self.svc.forget(scene, int(memory_id)):
             return f"已删除记忆 #{int(memory_id)}。"
