@@ -108,6 +108,31 @@ class GoldenPathTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已保存", msg)
         self.assertEqual((await self.env.stats())["memories"], 1)
 
+    async def test_删除账号记忆要二次确认(self) -> None:
+        """一条命令删掉整库太危险：先出警告，确认时必须把 id 再写一遍。"""
+        ev = self.env.event(platform_id="qq-01", sender_id="u1", admin=True)
+        await self.plugin.tool_save_memory(ev, "用户怕辣")
+        self.assertEqual((await self.env.stats("qq-01"))["memories"], 1)
+
+        async def run(argv: str) -> list[str]:
+            ev.message_str = argv
+            return [row["text"] async for row in self.plugin.fleet_purge(ev)]
+
+        first = await run("/fleet 删除账号记忆 qq-01")
+        self.assertIn("永不可恢复", first[-1])
+        self.assertIn("/fleet 删除账号记忆 qq-01 确认", first[-1])
+        self.assertEqual((await self.env.stats("qq-01"))["memories"], 1,
+                         "只出警告，不能真的删")
+
+        # 写了别的话也不算确认，仍只提醒
+        again = await run("/fleet 删除账号记忆 qq-01 好的")
+        self.assertIn("永不可恢复", again[-1])
+        self.assertEqual((await self.env.stats("qq-01"))["memories"], 1)
+
+        done = await run("/fleet 删除账号记忆 qq-01 确认")
+        self.assertIn("已删除", done[-1])
+        self.assertEqual((await self.env.stats("qq-01"))["memories"], 0)
+
     async def test_落库到总结到检索到删除(self) -> None:
         ev = self.env.event(message="我平时只喝乌龙茶")
 

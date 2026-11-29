@@ -56,13 +56,18 @@ def _now(now: float | None) -> float:
 
 
 async def list_scopes(db: Any, bot_id: BotId, *, min_active: int = 1) -> list[dict]:
-    """该账号下「有活跃记忆」的全部作用域，按条数降序。
+    """该账号下可管理的作用域：有活跃记忆的 ∪ 有非空私聊常驻的。
 
     这一个调用就是下钻页左栏的全部数据来源。它存在的意义在存储层的注释里
     写过：没有它，调用方只能自己维护 owner 清单，重启即丢。
+
+    为什么要并上「只有常驻」的人：新账号第一句话就可能是「以后叫我小满」，
+    这时归档记忆还是 0 条。只按记忆列作用域的话，下拉里选不到这个人，
+    页面还会提示「无法确定用户，常驻无从读取」，管理员会误以为写入失败。
+    这类作用域 `count` 记 0——它确实没有归档记忆，界面按「0 条」展示即可。
     """
     rows = await db.memories.list_scopes(bot_id, min_active=min_active)
-    return [
+    out = [
         {
             "scope": str(key.scope),
             "owner_id": key.owner_id or "",
@@ -71,6 +76,20 @@ async def list_scopes(db: Any, bot_id: BotId, *, min_active: int = 1) -> list[di
         }
         for key, count in rows
     ]
+    seen = {(r["scope"], r["owner_id"], r["group_id"]) for r in out}
+    resident = getattr(db, "resident", None)
+    if resident is None:
+        return out
+    try:
+        owners = await resident.list_resident_owners(bot_id)
+    except Exception:  # noqa: BLE001 — 清单少一层不该拖垮整个下钻页
+        return out
+    for owner in owners:
+        if ("user", str(owner), "") in seen:
+            continue
+        out.append({"scope": "user", "owner_id": str(owner),
+                    "group_id": "", "count": 0})
+    return out
 
 
 def key_of(bot_id: BotId, *, scope: str, owner_id: str = "", group_id: str = "") -> MemoryKey:
@@ -104,6 +123,7 @@ def to_row(memory: Any) -> dict:
         "ts": float(memory.ts or 0.0),
         "updated_ts": float(memory.updated_ts or 0.0),
         "merged_into": int(memory.merged_into or 0),
+        "superseded_by": int(memory.superseded_by or 0),
         "hits": int(memory.hits or 0),
         "pinned": bool(memory.pinned),
         "chars": len(memory.content or ""),
@@ -169,6 +189,8 @@ async def edit_memory(
         raise KeyError("记忆不存在")
     if not existing.is_active:
         raise ValueError("这条记忆已被合并或删除，先恢复再编辑")
+    if not existing.is_current:
+        raise ValueError("这条记忆已被更新的版本取代，改它不会生效；请编辑当前版本")
 
     changes: dict[str, Any] = {"updated_ts": _now(now)}
     if content is not None:

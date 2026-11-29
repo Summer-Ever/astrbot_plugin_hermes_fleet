@@ -432,5 +432,38 @@ class ScopeTest(_Base):
         self.assertNotIn("本群禁广告", await self.svc.inject_block(p, "hi"))
 
 
+class EmptyAccountResidentTest(_Base):
+    """全新账号（零消息、零归档记忆）也必须能写常驻。
+
+    面板在「还没有任何记忆」时会提示「无法确定用户，常驻无从读取」，
+    那只是作用域清单只从归档记忆生成造成的**展示限制**。真正的写入只依赖
+    bot + 发送者 id，不能因为库是空的就失败——第一句寒暄里用户完全可能
+    直接要求「以后叫我小满」。
+    """
+
+    async def test_空库也能写私聊常驻(self) -> None:
+        p = await self.private(sender="openid-new")
+        db = self.reg.get(str(p.bot_id))
+        self.assertEqual(db.stats()["messages"], 0)
+        self.assertEqual(db.stats()["memories"], 0)
+
+        entry = await self.svc.set_resident(p, "address", "小满")
+        self.assertEqual(entry.text, "小满")
+        self.assertEqual(await self.svc.resident_snapshot(p), {"address": "小满"})
+
+        text = await self.svc.inject_block(p, "以后叫我小满")
+        self.assertIn("小满", text)
+        self.assertIn(INJECT_OPEN, text)
+        self.assertEqual(db.stats()["memories"], 0, "写常驻不该顺手造归档记忆")
+
+    async def test_空库也能写群常驻且不串私聊(self) -> None:
+        g = await self.group(sender="openid-new", gid="g-new")
+        await self.svc.set_resident(g, "rules", "本群禁广告")
+        self.assertIn("本群禁广告", await self.svc.inject_block(g, "hi"))
+
+        p = await self.private(sender="openid-new")
+        self.assertNotIn("本群禁广告", await self.svc.inject_block(p, "hi"))
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

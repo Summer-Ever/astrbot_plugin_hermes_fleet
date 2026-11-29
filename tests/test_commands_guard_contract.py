@@ -48,7 +48,12 @@ class TestHelp(unittest.TestCase):
         self.assertIn("/提取常驻记忆", text)
         self.assertIn("/hc帮助", text)
         self.assertIn("/提取记忆", text)
-        self.assertIn("/导入记忆", text)
+        # 这两条仍可用，但不再列进帮助：命令本身没删。
+        self.assertNotIn("/导入记忆", text)
+        self.assertNotIn("/fleet 常驻", text)
+        # 来自分段回复插件，本插件不注册，只做提示。
+        self.assertIn("/关闭分段输出", text)
+        self.assertIn("/开启分段输出", text)
 
     def test_管理员指令只对管理员可见(self) -> None:
         plain = render_help(admin=False)
@@ -56,6 +61,8 @@ class TestHelp(unittest.TestCase):
         self.assertNotIn("/fleet 删除账号记忆", plain)
         self.assertIn("/fleet 删除账号记忆", full)
         self.assertIn("管理员指令", full)
+        self.assertNotIn("/hc管理员帮助", plain, "普通帮助不展示管理员入口")
+        self.assertIn("/hc管理员帮助", full)
 
     def test_帮助里的指令都真的注册了(self) -> None:
         """帮助里写了却没注册，比没写帮助更误导人。"""
@@ -64,10 +71,10 @@ class TestHelp(unittest.TestCase):
             for line in MAIN.splitlines()
             if '.command("' in line and 'def ' not in line
         }
-        for name in ("提取常驻记忆", "hc帮助", "提取记忆", "导入记忆",
+        for name in ("提取常驻记忆", "hc帮助", "hc管理员帮助", "提取记忆", "导入记忆",
                      "常驻", "状态", "我是谁", "消息总结为记忆", "整理",
                      "修改亲密关系和情感表达",
-                     "账号列表", "删除账号记忆", "帮助"):
+                     "账号列表", "删除账号记忆", "帮助", "管理员帮助"):
             self.assertIn(name, registered, f"帮助提到了 /{name}，但没有注册")
 
 
@@ -88,10 +95,18 @@ class TestCommandContract(unittest.TestCase):
             MAIN.count("async for result in self._resident_prompt_flow(event)"), 2
         )
 
-    def test_hc帮助两个入口都调纯文案函数(self) -> None:
+    def test_普通帮助不按调用者身份展开管理员指令(self) -> None:
+        """/hc帮助 与 /fleet 帮助 都只给普通清单，管理员要另开命令。"""
         self.assertIn('@filter.command("hc帮助")', MAIN)
         self.assertIn('@fleet.command("帮助")', MAIN)
-        self.assertEqual(MAIN.count("render_help(admin=self._is_admin(event))"), 2)
+        self.assertEqual(MAIN.count("render_help(admin=False)"), 2)
+
+    def test_管理员帮助两个入口都在且过权限(self) -> None:
+        self.assertIn('@filter.command("hc管理员帮助")', MAIN)
+        self.assertIn('@fleet.command("管理员帮助")', MAIN)
+        self.assertEqual(MAIN.count("render_help(admin=True)"), 1)
+        self.assertIn("if not self._is_admin(event):", MAIN)
+        self.assertEqual(MAIN.count("self._admin_help_text(event)"), 2)
 
     def test_导出的是实际注入块而非词条摘要(self) -> None:
         flow = MAIN.split("async def _resident_prompt_flow", 1)[1].split(

@@ -458,7 +458,7 @@
     if (!owners.length) {
       const opt = document.createElement("option");
       opt.value = "";
-      opt.textContent = "（该账号还没有记忆，先在上面选一个作用域）";
+      opt.textContent = "（该账号还没有记忆或常驻词条）";
       ownerSel.appendChild(opt);
     }
     st.resOwner = owners.includes(keepOwner) ? keepOwner : (owners[0] || "");
@@ -541,7 +541,7 @@
     renderResidentSelectors();
     if (!st.resOwner) {
       renderResident({});
-      $("res-hint").textContent = "这个账号还没有任何记忆，无法确定用户，常驻无从读取。";
+      $("res-hint").textContent = "这个账号还没有记忆或常驻词条，先和它聊几句再来。";
       return;
     }
     try {
@@ -880,8 +880,8 @@
       d.items.forEach((it) => {
         const row = el("div", "preview-item");
         row.appendChild(el("span", "badge muted", it.kind));
-        row.appendChild(el("span", "preview-text", it.content));
-        row.appendChild(el("span", "dim small",
+        row.appendChild(previewText(it.content));
+        row.appendChild(el("span", "dim small preview-owner",
           it.owner ? "→ " + it.owner : "→ 群公共"));
         out.appendChild(row);
       });
@@ -922,22 +922,45 @@
     }
   }
 
+  function previewText(text) {
+    // 固定一行 + 省略号；完整内容放 title，悬停可看。
+    const span = el("span", "preview-text", text);
+    span.title = text;
+    return span;
+  }
+
   function mergeRow(g) {
-    const box = el("div", "preview-item");
-    box.appendChild(el("span", "badge accent", "保留 #" + g.keep.id));
-    box.appendChild(el("span", "preview-text", g.keep.content));
+    // 外层必须是纵向容器：把行套进横向 flex，内层会被压成一字一行。
+    const box = el("div", "preview-box");
+    const head = el("div", "preview-item");
+    head.appendChild(el("span", "badge accent", "保留 #" + g.keep.id));
+    head.appendChild(previewText(g.keep.content));
+    box.appendChild(head);
     g.merge.forEach((m) => {
       const row = el("div", "preview-item dim");
       row.appendChild(el("span", "badge muted", "并入 #" + m.id));
-      row.appendChild(el("span", "preview-text", m.content));
+      row.appendChild(previewText(m.content));
       box.appendChild(row);
     });
     if (g.content) {
       const row = el("div", "preview-item");
       row.appendChild(el("span", "badge ok", "新表述"));
-      row.appendChild(el("span", "preview-text", g.content));
+      row.appendChild(previewText(g.content));
       box.appendChild(row);
     }
+    return box;
+  }
+
+  function supersedeRow(s) {
+    const box = el("div", "preview-box");
+    const oldRow = el("div", "preview-item dim");
+    oldRow.appendChild(el("span", "badge muted", "旧 #" + s.old.id));
+    oldRow.appendChild(previewText(s.old.content));
+    box.appendChild(oldRow);
+    const newRow = el("div", "preview-item");
+    newRow.appendChild(el("span", "badge ok", "改为 #" + s.new.id));
+    newRow.appendChild(previewText(s.new.content));
+    box.appendChild(newRow);
     return box;
   }
 
@@ -952,27 +975,31 @@
     out.appendChild(el("p", "dim small", "正在调用模型，可能需要几十秒…"));
     try {
       const d = await apiPost("actions/consolidate/preview", { platform_id: st.pid });
+      const sup = d.supersedes || 0;
       clear(out);
       out.appendChild(el("p", "small",
-        "检查 " + d.scopes + " 个作用域 → " + d.groups + " 组建议（共 " +
-        d.merges + " 条会被并掉），用时 " + (d.elapsed_ms / 1000).toFixed(1) + "s"));
-      if (!d.groups) {
-        out.appendChild(el("p", "dim small", "没有可合并的重复记忆。"));
+        "检查 " + d.scopes + " 个作用域 → " + d.groups + " 组重复（共 " +
+        d.merges + " 条会被并掉），" + sup + " 条旧说法会被标记为已更新，用时 " +
+        (d.elapsed_ms / 1000).toFixed(1) + "s"));
+      if (!d.groups && !sup) {
+        out.appendChild(el("p", "dim small", "没有可合并的重复记忆，也没有需要更新的旧版本。"));
       }
       d.plans.forEach((p) => {
-        if (!p.groups.length && !p.error) return;
+        const old = p.supersede || [];
+        if (!p.groups.length && !old.length && !p.error) return;
         const sec = el("div", "preview-group");
         sec.appendChild(el("p", "small", scopeText(p)));
         if (p.error) sec.appendChild(el("p", "dim small", "失败：" + p.error));
         p.groups.forEach((g) => sec.appendChild(mergeRow(g)));
+        old.forEach((s) => sec.appendChild(supersedeRow(s)));
         out.appendChild(sec);
       });
       renderLog(out, d.log);
-      if (d.groups) {
+      if (d.groups || sup) {
         apply.classList.remove("hidden");
         toast("预览完成，确认后才会写库");
       } else {
-        toast("预览完成：没有可合并的记忆");
+        toast("预览完成：没有需要整理的记忆");
       }
     } catch (err) {
       clear(out);

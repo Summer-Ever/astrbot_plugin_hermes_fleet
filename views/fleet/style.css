@@ -403,7 +403,7 @@ button, input, select { font: inherit; color: inherit; }
 .tab:hover { color: var(--text); }
 .tab.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
 
-.tab-pane { display: block; }
+.tab-pane { display: block; min-width: 0; }
 
 /* ---------------------------------------------------------------- 记忆 */
 
@@ -537,13 +537,30 @@ button, input, select { font: inherit; color: inherit; }
 .res-limits label { display: inline-flex; align-items: center; gap: 6px; }
 .res-limits .tiny-input { width: 92px; }
 
-.preview-group { margin-top: 8px; display: flex; flex-direction: column; gap: 2px; }
+.preview-group { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; width: 100%; }
+/* 一组重复/一组新旧版本装在一个纵向容器里。绝不能把行再套进横向 flex：
+   内层会退化成「最小内容宽度」，中文最小宽度就是一个字，于是竖着排。 */
+.preview-box {
+  width: 100%; box-sizing: border-box;
+  display: flex; flex-direction: column; gap: 4px;
+  padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px;
+  background: rgba(127, 127, 127, .05);
+}
 .preview-item {
-  display: flex; align-items: flex-start; gap: 6px;
-  padding: 4px 0; font-size: 12.5px;
+  display: flex; align-items: center; gap: 6px;
+  width: 100%; min-width: 0; box-sizing: border-box;
+  padding: 3px 0; font-size: 12.5px; white-space: nowrap;
+  overflow: hidden;
 }
 .preview-item.dim { opacity: .7; }
-.preview-text { flex: 1; min-width: 0; word-break: break-word; }
+/* 每条记忆固定一行，超长省略；完整内容放 title，悬停可见。 */
+.preview-text {
+  flex: 1 1 auto; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  line-height: 1.55;
+}
+.preview-box { overflow: hidden; }
+.preview-owner { flex: none; white-space: nowrap; }
 .result .badge { flex: none; }
 
 .merge-list { overflow: auto; display: flex; flex-direction: column; gap: 6px; }
@@ -597,6 +614,17 @@ button, input, select { font: inherit; color: inherit; }
 /* ---------------------------------------------------------------- 卡片 */
 
 .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
+/* 操作页：栏目一行一个、宽度吃满。多列网格在窄容器里会把卡片压成
+   「最小内容宽度」——中文最小宽度就是一个字，于是整张卡片竖着排。
+   单列 + minmax(0,1fr) 从结构上排除这种压缩。 */
+#pane-actions .cards {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr) !important;
+  gap: 12px;
+}
+#pane-actions .card { width: 100%; min-width: 0; }
+#pane-actions .card p { white-space: normal; }
+#pane-actions .result { width: 100%; min-width: 0; }
 .card {
   background: var(--panel); border: 1px solid var(--border);
   border-radius: 12px; padding: 16px 18px;

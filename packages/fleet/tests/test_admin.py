@@ -29,6 +29,9 @@ from hermes_contracts import (  # noqa: E402
     Memory,
     MemoryId,
     MemoryScope,
+    ResidentBlock,
+    ResidentEntry,
+    ResidentScope,
     Visibility,
 )
 from hermes_fleet import admin  # noqa: E402
@@ -72,6 +75,43 @@ class TestScopes(AdminBase):
         only = await self.put("唯一一条", owner="u9")
         await admin.forget_memories(self.db, BOT, [int(only.id)])
         self.assertEqual(await admin.list_scopes(self.db, BOT), [])
+
+    async def _set_resident(self, owner: str, text: str) -> None:
+        await self.db.resident.upsert(ResidentEntry(
+            bot_id=BOT, owner_id=owner, scope=ResidentScope.for_private(),
+            block=ResidentBlock.ADDRESS, text=text, updated_ts=NOW))
+
+    async def test_只有常驻没有归档的用户也进清单(self) -> None:
+        """新账号第一句就可能是「以后叫我小满」：这时归档还是 0 条，
+        但管理台必须能选到这个人，否则页面会误报「常驻无从读取」。"""
+        await self._set_resident("u-resident-only", "小满")
+        rows = await admin.list_scopes(self.db, BOT)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["scope"], "user")
+        self.assertEqual(rows[0]["owner_id"], "u-resident-only")
+        self.assertEqual(rows[0]["count"], 0, "没有归档记忆就该显示 0 条")
+
+    async def test_同一人的常驻与记忆只出现一次(self) -> None:
+        await self.put("用户喜欢乌龙茶", owner="u1")
+        await self._set_resident("u1", "小满")
+        rows = await admin.list_scopes(self.db, BOT)
+        self.assertEqual([r["owner_id"] for r in rows], ["u1"])
+        self.assertEqual(rows[0]["count"], 1)
+
+    async def test_清空常驻后不再列出(self) -> None:
+        """清空过的槽位不能让人永远留在下拉里。"""
+        await self._set_resident("u-only", "小满")
+        await self._set_resident("u-only", "")
+        self.assertEqual(await admin.list_scopes(self.db, BOT), [])
+
+    async def test_只有群常驻的用户也能被选中(self) -> None:
+        """群常驻也按 owner 存：只补群号不给 owner，仍然读不到那一格。"""
+        await self.db.resident.upsert(ResidentEntry(
+            bot_id=BOT, owner_id="u-group", scope=ResidentScope.for_group("g1"),
+            block=ResidentBlock.RULES, text="本群禁广告", updated_ts=NOW))
+        rows = await admin.list_scopes(self.db, BOT)
+        self.assertEqual([r["owner_id"] for r in rows], ["u-group"])
+        self.assertEqual(rows[0]["count"], 0)
 
 
 class TestPagingAndSearch(AdminBase):

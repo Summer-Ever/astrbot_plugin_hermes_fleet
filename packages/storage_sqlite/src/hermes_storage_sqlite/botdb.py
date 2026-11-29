@@ -168,6 +168,25 @@ class SqliteResidentStore:
             ))
         return out
 
+    async def list_resident_owners(self, bot_id: BotId) -> list[str]:
+        """有过**非空常驻**（私聊或群）的 owner 清单。
+
+        管理台的作用域下拉原来只从归档记忆生成，于是「刚开聊、只让它记住称呼、
+        还没有任何归档记忆」的用户在下拉里完全看不到，页面还会提示
+        「无法确定用户，常驻无从读取」——写入本身是好的，纯粹是清单少了一层。
+
+        与 `list_groups` 补群常驻是同一个理由：群常驻也是按 owner 存的，
+        只补群号不给 owner，仍然读不到那一格。空词条（清空过的槽位）不算，
+        否则清空之后这个人会永远留在下拉里。
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "select distinct owner_id from resident"
+                " where bot_id=? and content<>'' and owner_id<>''",
+                (str(bot_id),),
+            ).fetchall()
+        return [str(r[0]) for r in rows if r[0]]
+
     async def upsert(self, entry: ResidentEntry) -> ResidentEntry:
         text = clip(entry.text, MAX_RESIDENT_BLOCK_CHARS)
         ts = entry.updated_ts or self._now()

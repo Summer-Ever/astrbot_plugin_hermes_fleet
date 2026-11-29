@@ -1005,15 +1005,31 @@ class HermesFleet(Star):
             f"【{where}常驻记忆提示词｜模型每轮实际收到的原文】\n{block}"
         )
 
+    def _admin_help_text(self, event: AstrMessageEvent) -> str:
+        """管理员帮助的文案。非管理员只给一句指路，不展开管理员指令。"""
+        if not self._is_admin(event):
+            return "该命令需要管理员权限。普通指令可用 /hc帮助 查看。"
+        return render_help(admin=True)
+
     @filter.command("hc帮助")
     async def hc_help(self, event: AstrMessageEvent):
-        """列出本插件可用的指令。"""
-        yield event.plain_result(render_help(admin=self._is_admin(event)))
+        """列出普通指令；管理员指令用 /hc管理员帮助 查看。"""
+        yield event.plain_result(render_help(admin=False))
+
+    @filter.command("hc管理员帮助")
+    async def hc_admin_help(self, event: AstrMessageEvent):
+        """列出全部指令，含管理员指令。"""
+        yield event.plain_result(self._admin_help_text(event))
 
     @fleet.command("帮助")
     async def fleet_help(self, event: AstrMessageEvent):
         """同 /hc帮助（命令组入口）。"""
-        yield event.plain_result(render_help(admin=self._is_admin(event)))
+        yield event.plain_result(render_help(admin=False))
+
+    @fleet.command("管理员帮助")
+    async def fleet_admin_help(self, event: AstrMessageEvent):
+        """同 /hc管理员帮助。"""
+        yield event.plain_result(self._admin_help_text(event))
 
     # ------------------------------------------------------------ 记忆导出
 
@@ -1308,14 +1324,29 @@ class HermesFleet(Star):
         if not self._is_admin(event):
             yield event.plain_result("该命令需要管理员权限。")
             return
-        parts = (event.message_str or "").split()
-        if len(parts) < 2:
+        args = self._command_args(event, "删除账号记忆")
+        if not args:
             yield event.plain_result(
-                "用法：/fleet 删除账号记忆 <适配器id>\n"
-                "这会物理删除该账号的整个记忆库（含消息、常驻、归档），不可撤销。"
+                "用法：/fleet 删除账号记忆 <账号id>\n"
+                "第一次发送只显示警告、不会删除；确认后要把 id 再写一遍并加「确认」。"
             )
             return
-        target = parts[1].strip()
+        target = args[0].strip()
+        # 二次确认。物理删除没有回滚，误触一次就是整库消失；多打四个字换回来。
+        # 注意这不是「只删你一个人的记录」——删的是这个机器人账号的整个库，
+        # 该账号下所有用户的记忆都会一起没，警告必须说清楚。
+        if len(args) < 2 or args[1].strip() not in ("确认", "确认删除", "confirm"):
+            yield event.plain_result(
+                f"⚠ 即将删除机器人账号 {target} 的全部数据。\n"
+                "这不是只删一个人的记录，而是该账号名下所有用户的：\n"
+                "· 全部归档记忆（含已合并的历史）\n"
+                "· 全部对话记录（消息原文、未总结的消息）\n"
+                "· 全部常驻词条（称呼、人设、画像、偏好、规则、口吻示例）\n"
+                "· 身份映射与账号备注\n"
+                "物理删除，永不可恢复。\n\n"
+                f"确认无误请发送：\n/fleet 删除账号记忆 {target} 确认"
+            )
+            return
         ok = self.registry.purge(target)
         yield event.plain_result(
             f"已删除账号 {target} 的记忆库。" if ok else f"账号 {target} 没有可删除的记忆库。"
