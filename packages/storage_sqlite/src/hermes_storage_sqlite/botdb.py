@@ -584,3 +584,20 @@ class SqliteBotDb:
                 "unsummarized": one(
                     "select count(*) from messages where summarized=0"),
             }
+
+    def last_activity_ts(self) -> float:
+        """最近一条对话消息的时间（0＝还没有任何消息）。
+
+        账号列表的「最后活跃」必须用它，不能用库文件 mtime：打开/关闭连接
+        会 checkpoint，`-shm` 更是每次访问都刷新，mtime 反映的是「最近有人
+        打开过这个库」，不是「最近有人说过话」。
+        """
+        with self._lock:
+            try:
+                row = self._conn.execute("select max(ts) from messages").fetchone()
+            except Exception:
+                return 0.0
+        try:
+            return float(row[0] or 0.0) if row else 0.0
+        except (TypeError, ValueError):
+            return 0.0

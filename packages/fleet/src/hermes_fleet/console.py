@@ -25,7 +25,7 @@ from typing import Any, Iterable, Sequence
 # 「按名称」用备注优先：页面上那一列显示的就是备注（没备注才显示 id），
 # 排序口径必须和眼睛看到的一致，否则会出现「按名称排了但还是乱序」。
 _SORTS = {
-    "recent": lambda r: -(r.get("last_write_at") or 0.0),
+    "recent": lambda r: -(r.get("last_active_at") or 0.0),
     "size": lambda r: -(r.get("size_bytes") or 0) - (r.get("wal_bytes") or 0),
     "name": lambda r: str(r.get("note") or r.get("platform_id")
                           or r.get("stem") or "").lower(),
@@ -76,7 +76,9 @@ def accounts_view(
             continue
         size = int(r.get("size_bytes") or 0)
         wal = int(r.get("wal_bytes") or 0)
-        last = float(r.get("last_write_at") or 0.0)
+        # 只认真实活动时间；没有记录的账号显示为「—」，不拿文件 mtime
+        # 顶替——那会把「管理台刚打开过库」显示成「刚聊过」。
+        last = float(r.get("last_active_at") or 0.0)
         age = (now - last) if last else None
         item = {
             "platform_id": pid,
@@ -86,7 +88,8 @@ def accounts_view(
             "size_bytes": size,
             "wal_bytes": wal,
             "size_text": _human_bytes(size + wal),
-            "last_write_at": last,
+            "last_write_at": float(r.get("last_write_at") or 0.0),
+            "last_active_at": last,
             "age_days": None if age is None else round(age / 86400.0, 1),
             "opened": bool(r.get("opened")),
             "orphan": bool(r.get("orphan")),
@@ -151,7 +154,7 @@ def _alerts(items: Sequence[dict], *, stale_days: float) -> list[dict]:
             out.append({
                 "level": "warn", "code": "stale", "platform_id": i["platform_id"],
                 "note": i.get("note") or "",
-                "message": f"已 {i['age_days']} 天没有新数据（阈值 {stale_days:g} 天）",
+                "message": f"已 {i['age_days']} 天没有新对话（阈值 {stale_days:g} 天）",
             })
     out.sort(key=lambda a: (LEVEL_ORDER.get(a["level"], 9), a["platform_id"]))
     return out
@@ -201,7 +204,7 @@ def health_view(
 
     normalized = []
     for r in accounts:
-        last = float(r.get("last_write_at") or 0.0)
+        last = float(r.get("last_active_at") or 0.0)
         normalized.append({
             **r,
             "age_days": None if not last else round((now - last) / 86400.0, 1),

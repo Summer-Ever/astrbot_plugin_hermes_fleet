@@ -119,6 +119,13 @@ class Filter:
 
         return decorator
 
+    def on_astrbot_loaded(self, *args: Any, **kwargs: Any):
+        def decorator(fn):
+            fn.__on_astrbot_loaded__ = True
+            return fn
+
+        return decorator
+
 
 class AstrMessageEvent:
     """基类占位。测试里的假事件不继承它，`main.py` 只做属性访问。"""

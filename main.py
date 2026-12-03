@@ -363,7 +363,12 @@ class HermesFleet(Star):
         self._bg_task: asyncio.Task | None = None
         self._vector_task: asyncio.Task | None = None
         self._local_task: asyncio.Task | None = None
+        self._activity_task: asyncio.Task | None = None
         self._bot_cursor = 0
+        # 延迟初始化状态：账号库迁移/后台总结/向量索引推迟到后台预热，
+        # 首次使用前由 _ensure_ready 兜底；_ready_lock 保证只初始化一次。
+        self._ready: bool = False
+        self._ready_lock = asyncio.Lock()
         self.consolidator = MemoryConsolidator(
             self.provider,
             min_active=int(self._get_cfg("consolidate_min_active", 30)),
@@ -596,6 +601,7 @@ class HermesFleet(Star):
     @filter.on_llm_request()
     async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest):
         try:
+            await self._ensure_ready()
             if not as_flag(self._get_cfg("memory_injection", True), True):
                 return
             query = (event.message_str or "").strip()
@@ -707,9 +713,10 @@ class HermesFleet(Star):
     @filter.on_llm_response()
     async def on_llm_response(self, event: AstrMessageEvent, resp: LLMResponse):
         try:
+            await self._ensure_ready()
             capture = as_flag(self._get_cfg("capture_messages", True), True)
-            if not self._bot_flag(
-                    self._platform_id(event), "capture_messages", capture):
+            pid = self._platform_id(event)
+            if not self._bot_flag(pid, "capture_messages", capture):
                 return
             user_text = (event.message_str or "").strip()
             reply = str(getattr(resp, "completion_text", "") or "").strip()
@@ -719,6 +726,8 @@ class HermesFleet(Star):
             await self.svc.capture_turn(
                 scene, str(event.unified_msg_origin or ""), user_text, reply
             )
+            # 管理台「最后活跃」只认真实对话，不认库文件 mtime。
+            self.registry.touch(pid)
         except Exception:
             logger.error(f"[hermes_fleet] 落库失败:\n{traceback.format_exc(limit=6)}")
 
@@ -743,6 +752,7 @@ class HermesFleet(Star):
             text (string): update 用，该词条完整新文本；整段覆盖，改写前先读旧内容合并，别把原有内容直接抹掉
             memory_id (number): forget 用，search 结果里的编号
         """
+        await self._ensure_ready()
         act = str(action or "").strip().lower()
         if act in ("", "help", "?", "说明"):
             return _MEMORY_HELP
@@ -802,6 +812,7 @@ class HermesFleet(Star):
                 "请改用 memory(action=update)，block 传 user，把这条并进现有内容后整段写回。"
             )
         memory = await self.svc.save(scene, text, kind=str(kind or "fact"))
+        self.registry.touch(str(scene.bot_id))
         return f"已保存（编号 #{int(memory.id)}）：{memory.content}"
 
     async def tool_update_resident(self, event: AstrMessageEvent, block: str,
@@ -856,6 +867,7 @@ class HermesFleet(Star):
             entry = await self.svc.set_resident(scene, str(block or ""), str(text or ""))
         except ValueError as exc:
             return str(exc)
+        self.registry.touch(str(scene.bot_id))
         # 回给模型的标签也用带主语的那一份：它要靠这个确认「写对了哪一格」，
         # 回一句「已更新『称呼』」等于把歧义又还给了它。
         label = INJECT_LABELS.get(entry.block, entry.block.value)
@@ -879,6 +891,7 @@ class HermesFleet(Star):
         """
         scene = await self.svc.scene(**self._scene_args(event))
         if await self.svc.forget(scene, int(memory_id)):
+            self.registry.touch(str(scene.bot_id))
             return f"已删除记忆 #{int(memory_id)}。"
         return f"没有找到编号 #{int(memory_id)} 的可删除记忆。"
 
@@ -923,6 +936,7 @@ class HermesFleet(Star):
 
     @fleet.command("状态")
     async def fleet_status(self, event: AstrMessageEvent):
+        await self._ensure_ready()
         st = self.registry.stats()
         pid = self._platform_id(event)
         scene = await self.svc.scene(**self._scene_args(event))
@@ -948,6 +962,7 @@ class HermesFleet(Star):
 
     @fleet.command("我是谁")
     async def fleet_whoami(self, event: AstrMessageEvent):
+        await self._ensure_ready()
         scene = await self.svc.scene(**self._scene_args(event))
         yield event.plain_result(
             f"账号（platform id）：{scene.bot_id}\n"
@@ -965,6 +980,7 @@ class HermesFleet(Star):
         确认模型到底写没写进去。没有这条命令时，唯一的检查手段是进面板翻
         数据库，等于「记住了吗」只能靠机器人自己说。
         """
+        await self._ensure_ready()
         scene = await self.svc.scene(**self._scene_args(event))
         values = await self.svc.resident_snapshot(scene)
         where = f"本群（{scene.group_id}）" if scene.is_group else "私聊"
@@ -1016,6 +1032,7 @@ class HermesFleet(Star):
         「这一轮聊得亲近」误导而越写越甜、越写越长。用户自己写一次，
         存进去是什么就是什么；模型只负责读，不负责改。
         """
+        await self._ensure_ready()
         marker = "修改亲密关系和情感表达"
         raw = str(event.message_str or "").strip()
         rest = raw.split(marker, 1)[1].strip() if marker in raw else ""
@@ -1047,6 +1064,7 @@ class HermesFleet(Star):
         ——含数据边界声明、维护约定与闭合标记，而不是六条词条的二手摘要。
         query 留空，避免带上只在某一轮有意义的「本轮核对」提示。
         """
+        await self._ensure_ready()
         scene = await self.svc.scene(**self._scene_args(event))
         block = await self.svc.inject_block(scene, "")
         if INJECT_OPEN not in block:
@@ -1133,6 +1151,7 @@ class HermesFleet(Star):
 
     async def _export_flow(self, event: AstrMessageEvent):
         """「提取记忆」的完整流程。两个命令入口共用，避免行为分叉。"""
+        await self._ensure_ready()
         if not as_flag(self._get_cfg("export_enabled", True), True):
             yield event.plain_result("记忆导出已在插件设置里关闭。")
             return
@@ -1264,6 +1283,7 @@ class HermesFleet(Star):
 
     async def _import_flow(self, event: AstrMessageEvent):
         """导入记忆配置的完整流程。两个命令入口共用。"""
+        await self._ensure_ready()
         if not as_flag(self._get_cfg("export_enabled", True), True):
             yield event.plain_result("记忆导入已在插件设置里关闭。")
             return
@@ -1547,6 +1567,11 @@ class HermesFleet(Star):
     # ------------------------------------------------------------ 生命周期
 
     async def initialize(self):
+        # 启动阶段不做任何重活：数据布局迁移、打开账号库、后台总结/向量索引
+        # 全部推迟到 on_astrbot_loaded 之后的后台预热，首次使用前由 _ensure_ready 兜底。
+        return
+
+    async def _deferred_init(self) -> None:
         # 先把 v1 的平铺库搬进 per-bot 目录，再统计。迁移是幂等的，失败也
         # 不会动原文件；只有真的搬了账号才打日志，避免每次启动刷屏。
         try:
@@ -1575,6 +1600,9 @@ class HermesFleet(Star):
             f"最多同时打开 {st['max_open']} 个"
         )
         self._register_web_apis()
+        # 旧账号的 bot.json 没有 last_active_at：后台补一次真实值（要开库读
+        # max(messages.ts)），不阻塞消息路径；补完页面就不再显示「—」。
+        self._activity_task = asyncio.create_task(self._backfill_activity())
         if as_flag(self._get_cfg("summarize_enabled", True), True):
             self._bg_task = asyncio.create_task(self._bg_loop())
             logger.info("[hermes_fleet] 自动总结已启动")
@@ -1584,6 +1612,38 @@ class HermesFleet(Star):
         if self.vector.settings.provider == "local":
             # 插件开着，本机模型就该在跑：启动即拉起，崩溃后自动重试。
             self._local_task = asyncio.create_task(self._local_guard_loop())
+
+    async def _ensure_ready(self) -> None:
+        """幂等地完成后台初始化；消息/命令/记忆工具入口使用资源前先调用。"""
+        if self._ready:
+            return
+        async with self._ready_lock:
+            if self._ready:
+                return
+            await self._deferred_init()
+            self._ready = True
+
+    async def _backfill_activity(self) -> None:
+        """给升级前没有活跃记录的账号补一次真实时间（一次性、后台）。"""
+        try:
+            filled = await asyncio.to_thread(self.registry.backfill_activity)
+            if filled:
+                logger.info(f"[hermes_fleet] 已补齐 {filled} 个账号的最后活跃时间")
+        except Exception:
+            logger.error(
+                f"[hermes_fleet] 补齐最后活跃时间失败：\n"
+                f"{traceback.format_exc(limit=4)}"
+            )
+
+    @filter.on_astrbot_loaded()
+    async def _prewarm(self) -> None:
+        """AstrBot 启动完成后在后台预热，避免拖慢启动。"""
+        await asyncio.sleep(30)
+        try:
+            await self._ensure_ready()
+            logger.info("[hermes_fleet] 后台预热完成")
+        except Exception:
+            logger.error("[hermes_fleet] 后台预热失败", exc_info=True)
 
     async def _local_guard_loop(self) -> None:
         """本机模型的守护循环：装了就该在跑。
@@ -1659,6 +1719,13 @@ class HermesFleet(Star):
         在 `closed database` 上抛异常；虽然不影响数据（写是事务的），
         但会糊住真正的关闭错误。
         """
+        if self._activity_task is not None:
+            self._activity_task.cancel()
+            try:
+                await self._activity_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._activity_task = None
         if self._bg_task is not None:
             self._bg_task.cancel()
             try:

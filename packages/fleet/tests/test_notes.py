@@ -132,7 +132,8 @@ class TestViewsUseNote(NoteBase):
         rows = [{
             "platform_id": "qq-01", "stem": "qq-01-a1b2c3d4", "file": "qq-01-a1b2c3d4.db",
             "note": "客服号", "size_bytes": 4096, "wal_bytes": 0,
-            "last_write_at": now - 30 * 86400, "opened": False,
+            "last_write_at": now - 30 * 86400,
+            "last_active_at": now - 30 * 86400, "opened": False,
             "orphan": False, "missing": False,
         }]
         view = accounts_view(rows, stale_days=7, now=now)

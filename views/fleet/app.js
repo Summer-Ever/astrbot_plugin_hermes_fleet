@@ -276,7 +276,10 @@
       tr.appendChild(tdName);
 
       tr.appendChild(el("td", "num w-90", it.size_text));
-      tr.appendChild(el("td", "w-130", relTime(it.last_write_at)));
+      const activeAt = Number(it.last_active_at) || 0;
+      const tdActive = el("td", "w-130", activeAt ? relTime(activeAt) : "—");
+      if (activeAt) tdActive.title = fullTime(activeAt);
+      tr.appendChild(tdActive);
 
       const st = it.stats;
       const tdMem = el("td", "num w-80");

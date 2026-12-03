@@ -28,13 +28,15 @@ DAY = 86400.0
 
 def row(pid: str, *, days_ago: float = 0.0, size: int = 4096, wal: int = 0,
         opened: bool = False, orphan: bool = False, missing: bool = False) -> dict:
+    active = 0.0 if days_ago < 0 else NOW - days_ago * DAY
     return {
         "platform_id": pid,
         "stem": pid.replace("/", "-") + "-a1b2c3d4",
         "file": "" if missing else pid.replace("/", "-") + "-a1b2c3d4.db",
         "size_bytes": size,
         "wal_bytes": wal,
-        "last_write_at": 0.0 if days_ago < 0 else NOW - days_ago * DAY,
+        "last_write_at": active,
+        "last_active_at": active,
         "opened": opened,
         "orphan": orphan,
         "missing": missing,
@@ -55,7 +57,8 @@ class TestAccountsView(unittest.TestCase):
     def test_search_matches_stem_too(self) -> None:
         """索引缺失时 platform_id 是空的，只能靠文件名找。"""
         rows = [{"platform_id": "", "stem": "alice-a1b2c3d4", "file": "alice-a1b2c3d4.db",
-                 "size_bytes": 1, "wal_bytes": 0, "last_write_at": NOW, "opened": False,
+                 "size_bytes": 1, "wal_bytes": 0, "last_write_at": NOW,
+                 "last_active_at": NOW, "opened": False,
                  "orphan": True, "missing": False}]
         v = accounts_view(rows, query="alice", now=NOW)
         self.assertEqual(v["total"], 1)

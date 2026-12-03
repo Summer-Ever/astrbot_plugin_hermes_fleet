@@ -48,6 +48,10 @@ BOT_DB_FILE = "memory.db"
 META_SCHEMA = 1
 MAX_DESCRIPTION = 200
 
+# 「最后活跃」落盘的最小间隔。每轮对话都写 bot.json 既没必要，也会让磁盘
+# 持续产生小文件 rename；一分钟一次足够让页面上的相对时间保持准确。
+ACTIVITY_TOUCH_GAP = 60.0
+
 # 可以按账号单独覆盖的开关。只收「策略」类开关：模型链、并发、间隔属于
 # 全局资源，按账号拆开会让「为什么这个号半夜在跑」无法归因。
 OVERRIDE_BOOLS = (
@@ -142,6 +146,7 @@ def _default_meta(platform_id: object) -> dict:
         "note": "",
         "description": "",
         "created_at": 0.0,
+        "last_active_at": 0.0,
         "overrides": {},
     }
 
@@ -445,10 +450,15 @@ class BotRegistry:
             created = float(data.get("created_at") or 0.0)
         except (TypeError, ValueError):
             created = 0.0
+        try:
+            active = float(data.get("last_active_at") or 0.0)
+        except (TypeError, ValueError):
+            active = 0.0
         meta = _default_meta(pid)
         meta["note"] = normalize_note(data.get("note"))
         meta["description"] = normalize_description(data.get("description"))
         meta["created_at"] = created
+        meta["last_active_at"] = active
         meta["overrides"] = clean_overrides(data.get("overrides"))
         self._meta_cache[stem] = dict(meta)
         return meta
@@ -580,8 +590,10 @@ class BotRegistry:
         整个 LRU 搅一遍，既慢又会把正在被注入路径使用的连接挤掉。
 
         能拿到什么、拿不到什么，要分清楚：
-        - **拿得到**（纯文件系统）：体积、最后写入时间、是否已打开。
-          WAL 模式下最近的写还在 `-wal` 里，所以 mtime 取主库与 wal 的较大值。
+        - **拿得到**（纯文件系统）：体积、最后活跃时间、是否已打开。
+          「最后活跃」读 `bot.json` 的 `last_active_at`，只由真实对话/记忆
+          写入更新；不能用库文件 mtime——打开/关闭会 checkpoint，`-shm`
+          更是每次访问都刷新，那样所有账号都会显示「刚刚」。
         - **拿不到**：记忆条数、未总结条数。这些必须查库，只能走
           `probe()`（有并发上限）或单账号详情页。
 
@@ -625,19 +637,22 @@ class BotRegistry:
             out.append({
                 "platform_id": pid, "stem": stem, "file": "",
                 "size_bytes": 0, "wal_bytes": 0, "last_write_at": 0.0,
+                "last_active_at": 0.0,
                 "opened": pid in opened, "orphan": False, "missing": True,
                 "note": notes.get(pid, ""),
                 "description": "", "overrides": {}, "created_at": 0.0,
             })
 
-        # 按最后写入倒序：运维最关心「哪个账号最近不动了」，排前面才有用。
-        out.sort(key=lambda r: -(r["last_write_at"] or 0))
+        # 按最后活跃倒序：运维最关心「哪个账号最近不动了」，排前面才有用。
+        # 没有活跃记录的账号排最后，而不是拿文件 mtime 顶替。
+        out.sort(key=lambda r: -(r.get("last_active_at") or 0.0))
         return out
 
     @staticmethod
     def _fill_meta(row: dict, meta: dict | None, notes: dict[str, str],
                    pid: str) -> None:
         row["note"] = notes.get(pid, "") if pid else ""
+        row["last_active_at"] = 0.0
         if meta:
             row["note"] = row["note"] or str(meta.get("note") or "")
             row["description"] = str(meta.get("description") or "")
@@ -646,6 +661,10 @@ class BotRegistry:
                 row["created_at"] = float(meta.get("created_at") or 0.0)
             except (TypeError, ValueError):
                 row["created_at"] = 0.0
+            try:
+                row["last_active_at"] = float(meta.get("last_active_at") or 0.0)
+            except (TypeError, ValueError):
+                row["last_active_at"] = 0.0
         else:
             row["description"] = ""
             row["overrides"] = {}
@@ -657,7 +676,10 @@ class BotRegistry:
         size = 0
         wal = 0
         last = 0.0
-        for suffix, key in (("", "size"), ("-wal", "wal"), ("-shm", None)):
+        # 只看主库与 -wal。-shm 是共享内存索引，任何进程打开库（包括管理台
+        # 探统计、后台索引同步）都会刷新它，把它算进「最近活动」会让所有
+        # 账号永远显示「刚刚」。
+        for suffix, key in (("", "size"), ("-wal", "wal")):
             try:
                 st = os.stat(path + suffix)
             except OSError:
@@ -666,8 +688,6 @@ class BotRegistry:
                 size = st.st_size
             elif key == "wal":
                 wal = st.st_size
-            # shm 只影响「最近活动」判断，不计入体积：它是共享内存索引，
-            # 正常 checkpoint 后会消失，算进占用会让人误以为库在膨胀。
             last = max(last, st.st_mtime)
         return {
             "platform_id": pid or "",
@@ -675,6 +695,8 @@ class BotRegistry:
             "file": name,
             "size_bytes": size,
             "wal_bytes": wal,
+            # 文件时间只作兜底展示；页面上的「最后活跃」以 bot.json 里的
+            # `last_active_at` 为准（它只由真实对话/记忆写入更新）。
             "last_write_at": last,
             "opened": bool(pid) and pid in opened,
             # 备注/描述/开关由 `_fill_meta` 补齐（这里拿不到 json 快照）。
@@ -684,6 +706,89 @@ class BotRegistry:
             "orphan": not pid,
             "missing": not os.path.exists(path),
         }
+
+    # ------------------------------------------------------------ 活跃时间
+
+    def touch(self, platform_id: str, ts: float | None = None) -> bool:
+        """记录一次真实活动（对话落库或记忆写入）。
+
+        写进 `bot.json` 而不是靠库文件 mtime：打开/关闭连接会 checkpoint，
+        `-shm` 更是每次访问都刷新，文件时间分不清「有人说话」和「有人点了
+        一下管理台」。按 `ACTIVITY_TOUCH_GAP` 节流，避免每轮对话都落盘。
+        """
+        pid = str(platform_id or UNKNOWN_BOT).strip() or UNKNOWN_BOT
+        at = float(time.time() if ts is None else ts)
+        stem = bot_file_stem(pid)
+        with self._lock:
+            meta = self._read_meta(stem)
+            if meta is None:
+                return False
+            try:
+                prev = float(meta.get("last_active_at") or 0.0)
+            except (TypeError, ValueError):
+                prev = 0.0
+            if at <= prev or at - prev < ACTIVITY_TOUCH_GAP:
+                return False
+            meta = dict(meta)
+            meta["last_active_at"] = at
+            try:
+                self._write_meta(stem, meta)
+            except Exception:
+                # 活跃时间只是展示/告警用，写失败不能影响对话落库。
+                return False
+            return True
+
+    def backfill_activity(self) -> int:
+        """给还没有活跃记录的账号补一次真实时间（读 `max(messages.ts)`）。
+
+        升级前 `bot.json` 里没有这个字段；不补的话页面会一直显示「—」。
+        只处理 `last_active_at == 0` 的账号，已经记录过的绝不再查库。
+        逐库打开、立即关闭，避免把 LRU 冲掉；单库失败只跳过该账号。
+        """
+        filled = 0
+        for stem in self._bot_dir_names():
+            meta = self._read_meta(stem)
+            if not meta:
+                continue
+            try:
+                if float(meta.get("last_active_at") or 0.0) > 0:
+                    continue
+            except (TypeError, ValueError):
+                pass
+            pid = str(meta.get("platform_id") or "").strip()
+            if not pid:
+                continue
+            was_open = self.is_open(pid)
+            try:
+                ts = float(self.get(pid).last_activity_ts() or 0.0)
+            except Exception:
+                continue
+            finally:
+                if not was_open:
+                    try:
+                        self.close_bot(pid)
+                    except Exception:
+                        pass
+            if ts <= 0:
+                continue
+            with self._lock:
+                meta = self._read_meta(stem)
+                if not meta:
+                    continue
+                try:
+                    cur = float(meta.get("last_active_at") or 0.0)
+                except (TypeError, ValueError):
+                    cur = 0.0
+                if ts <= cur:
+                    continue
+                meta = dict(meta)
+                meta["last_active_at"] = ts
+                try:
+                    self._write_meta(stem, meta)
+                except Exception:
+                    continue
+            filled += 1
+        return filled
 
     def index_of(self, stem: str) -> str:
         """文件名主干 → platform_id，查不到返回空串。"""
