@@ -488,7 +488,7 @@ class VectorGlue:
             if victim is None:
                 # 全都在用：宁可暂时超限，也不关掉别人正在读的连接。
                 break
-            _pid, old = self._stores.pop(victim)
+            old = self._stores.pop(victim)
             old.close()
         return store
 
